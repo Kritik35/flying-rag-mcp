@@ -1,0 +1,413 @@
+from __future__ import annotations
+"""Production Persistent Multiclient Loopback MCP Service (F38-F46)."""
+
+import argparse
+import asyncio
+from contextlib import asynccontextmanager
+import json
+import logging
+import os
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+# Pre-parse bootstrap flags before third-party/config imports so detached
+# OS process launches (e.g. Win32_Process.Create / Task Scheduler) work cleanly.
+for _idx, _arg in enumerate(sys.argv[1:], start=1):
+    if _arg == "--extra-pythonpath" and _idx + 1 < len(sys.argv) and sys.argv[_idx + 1]:
+        for _xp in reversed(sys.argv[_idx + 1].split(os.pathsep)):
+            if _xp and _xp not in sys.path:
+                sys.path.insert(0, _xp)
+    elif _arg == "--config" and _idx + 1 < len(sys.argv) and sys.argv[_idx + 1]:
+        os.environ["FLYING_RAG_CONFIG"] = sys.argv[_idx + 1]
+os.environ.setdefault("NO_PROXY", "*")
+os.environ.setdefault("no_proxy", "*")
+os.environ.setdefault("PYTHONUTF8", "1")
+
+from jsonschema.validators import validator_for
+import mcp.types as mt
+from mcp.server import Server
+from mcp.server.transport_security import TransportSecuritySettings
+from starlette.applications import Starlette
+from starlette.routing import Route
+import uvicorn
+
+from rag_server.admission import AdmissionController, LifecycleTracer
+from rag_server.security import BearerAndPolicyASGI, load_or_create_canonical_tokens
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, str(default)))
+    except ValueError:
+        return default
+
+
+def _default_state_dir() -> Path:
+    base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+    return base / "FlyingRAG" / "persistent_mcp"
+
+
+def acquire_singleton_lock(lock_path: Path, port: int):
+    """Acquire non-blocking Windows file lock and record owner metadata separately."""
+    import msvcrt
+
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    meta_path = lock_path.with_suffix(".meta.json")
+    f = lock_path.open("a+b")
+    try:
+        f.seek(0)
+        msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+    except OSError:
+        holder = meta_path.read_text(encoding="utf-8", errors="replace").strip() if meta_path.exists() else "locked"
+        f.close()
+        raise SystemExit(f"Singleton lock active on {lock_path}: {holder}")
+    # Only overwrite metadata after exclusive file lock is acquired (clears any stale crash metadata safely)
+    meta_path.write_text(
+        json.dumps({"pid": os.getpid(), "port": port, "started": time.time()}),
+        encoding="utf-8",
+    )
+    return f
+
+
+def serve_persistent(
+    *,
+    host: str = "127.0.0.1",
+    port: int = 18091,
+    sdk_mode: str = "P2",
+    fmt: str = "S1",
+    max_active: int = 1,
+    max_queue: int = 2,
+    allow_mutations: bool = False,
+    drain_timeout: float = 15.0,
+    graceful_shutdown_timeout: float = 3.0,
+    state_dir: Path | None = None,
+    lock_file: Path | None = None,
+    token_file: Path | None = None,
+    stop_file: Path | None = None,
+    trace_file: Path | None = None,
+    log_file: Path | None = None,
+    readonly_lancedb: bool = False,
+) -> None:
+    if host not in ("127.0.0.1", "::1", "localhost"):
+        raise ValueError(f"Refusing non-loopback bind host: {host}")
+    if fmt not in ("S1", "compact", "S2"):
+        raise ValueError(f"Unsupported response format: {fmt}")
+
+    sdir = state_dir or _default_state_dir()
+    sdir.mkdir(parents=True, exist_ok=True)
+    lock_path = lock_file or (sdir / f"flyingrag_mcp_{port}.lock")
+    tok_path = token_file or (sdir / f"flyingrag_mcp_{port}.token.json")
+    stop_path = stop_file or (sdir / f"flyingrag_mcp_{port}.stop")
+
+    lock_handle = acquire_singleton_lock(lock_path, port)
+    if log_file is not None:
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+        if log_file.exists() and log_file.stat().st_size >= 5 * 1024 * 1024:
+            for generation in (3, 2, 1):
+                previous = Path(f"{log_file}.{generation - 1}") if generation > 1 else log_file
+                if previous.exists():
+                    previous.replace(Path(f"{log_file}.{generation}"))
+        stream = log_file.open("a", encoding="utf-8", errors="replace", buffering=1)
+        sys.stdout = stream
+        sys.stderr = stream
+    read_token, admin_token, tok_source = load_or_create_canonical_tokens(
+        tok_path,
+        port=port,
+        explicit_token=os.environ.get("FLYING_RAG_MCP_TOKEN") or None,
+        explicit_admin=os.environ.get("FLYING_RAG_MCP_ADMIN_TOKEN") or None,
+    )
+
+    tracer = LifecycleTracer(trace_file)
+    admission = AdmissionController(max_active=max_active, max_queue=max_queue, tracer=tracer)
+
+    import config_loader
+    cfg = config_loader.require_config()
+
+    from embedder.client import _DEFAULT_PROVIDER
+    from storage.fts_index import require_fts_index
+    import main as lifecycle
+    import rag_server.server as rag_srv
+
+    lance_dir = lifecycle.ROOT / cfg["storage"]["lancedb_path"]
+    require_fts_index(lance_dir, _DEFAULT_PROVIDER.get_dimension())
+    if not readonly_lancedb:
+        lifecycle.init_storage(cfg)
+    lifecycle.warmup(cfg)
+
+    definitions = rag_srv.get_tool_definitions()
+    input_schemas = {d["name"]: d["inputSchema"] for d in definitions}
+    validators = {n: validator_for(s)(s) for n, s in input_schemas.items()}
+    out_schema = {
+        "type": "object",
+        "properties": {"result": {"type": ["object", "array"]}},
+        "required": ["result"],
+        "additionalProperties": False,
+    }
+    out_validator = validator_for(out_schema)(out_schema)
+
+    def _safe_call(name: str, args: dict):
+        if name in ("search_documents", "search_drawings", "search_rules"):
+            q = args.get("query", "")
+            if isinstance(q, str) and len(q) > 8192:
+                return {"status": "error", "message": "Query exceeds maximum allowed length (8192)."}
+        if "top_k" in args and isinstance(args["top_k"], (int, float)):
+            if args["top_k"] < 1 or args["top_k"] > 50:
+                return {"status": "error", "message": "top_k must be between 1 and 50."}
+        return rag_srv._safe_result(rag_srv._dispatch(name, args))
+
+    def _validate_args(name: str, arguments: dict) -> str | None:
+        v = validators.get(name)
+        if v is None:
+            return None
+        err = next(v.iter_errors(arguments), None)
+        if err is None:
+            return None
+        cat = {
+            "required": "missing required argument",
+            "type": "incorrect argument type",
+            "enum": "unsupported value",
+        }.get(err.validator, "invalid arguments")
+        return f"Input validation error: {cat}"
+
+    def _pack_result(out):
+        if fmt == "S2":
+            wrapped = {"result": out}
+            out_validator.validate(wrapped)
+            return mt.CallToolResult.model_validate({"content": [], "structuredContent": wrapped})
+        text_out = json.dumps(
+            out,
+            ensure_ascii=False,
+            separators=(",", ":") if fmt == "compact" else None,
+            indent=None if fmt == "compact" else 2,
+        )
+        return mt.CallToolResult(content=[mt.TextContent(type="text", text=text_out)])
+
+    def _make_tools_list():
+        out = []
+        for d in definitions:
+            desc = d["description"]
+            if d["name"] == "reindex_path" and not allow_mutations:
+                desc = f"{desc} [Disabled in persistent read-only retrieval mode]"
+            item = {"name": d["name"], "description": desc, "inputSchema": d["inputSchema"]}
+            if fmt == "S2":
+                item["outputSchema"] = out_schema
+            out.append(mt.Tool.model_validate(item))
+        return out
+
+    async def _run_tool(name: str, arguments: dict, req_tag: str):
+        err = _validate_args(name, arguments)
+        if err:
+            return mt.CallToolResult(content=[mt.TextContent(type="text", text=err)], is_error=True)
+        try:
+            out = await admission.execute(_safe_call, req_tag, "http", name, arguments)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logging.getLogger("flying_rag.persistent").exception("Tool failure: %s", name)
+            out = {"error": "internal_error"}
+        if isinstance(out, dict) and out.get("_busy"):
+            return mt.CallToolResult(
+                content=[
+                    mt.TextContent(
+                        type="text",
+                        text=json.dumps({"status": out.get("status", "busy"), "message": out["message"]}, ensure_ascii=False),
+                    )
+                ],
+                is_error=True,
+            )
+        return _pack_result(out)
+
+    req_counter = 0
+
+    def _next_req_tag() -> str:
+        nonlocal req_counter
+        req_counter += 1
+        return f"r{req_counter}"
+
+    authority = f"{host}:{port}"
+    origin = f"http://{authority}"
+    sec_policy = TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=[authority],
+        allowed_origins=[origin],
+    )
+
+    if sdk_mode == "P2":
+        async def on_list_tools(ctx, params):
+            return mt.ListToolsResult(tools=_make_tools_list())
+
+        async def on_call_tool(ctx, params):
+            return await _run_tool(params.name, params.arguments or {}, _next_req_tag())
+
+        app = Server(
+            "flying-rag",
+            on_list_tools=on_list_tools,
+            on_call_tool=on_call_tool,
+            get_tool_input_schema=input_schemas.get,
+        )
+        base_asgi = app.streamable_http_app(host=host, json_response=True, transport_security=sec_policy)
+    else:
+        app = Server("flying-rag")
+
+        @app.list_tools()
+        async def _p1_list():
+            return _make_tools_list()
+
+        @app.call_tool()
+        async def _p1_call(name: str, arguments: dict):
+            res = await _run_tool(name, arguments or {}, _next_req_tag())
+            if res.isError:
+                raise RuntimeError(res.content[0].text)
+            return res.content
+
+        from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+        manager = StreamableHTTPSessionManager(app=app, json_response=True, security_settings=sec_policy)
+
+        class _Endpoint:
+            async def __call__(self, scope, receive, send):
+                await manager.handle_request(scope, receive, send)
+
+        @asynccontextmanager
+        async def _lifespan(_app):
+            async with manager.run():
+                yield
+
+        base_asgi = Starlette(routes=[Route("/mcp", _Endpoint(), methods=["GET", "POST", "DELETE"])], lifespan=_lifespan)
+
+    import platform
+    import sqlite3
+    from importlib.metadata import version
+
+    runtime = {
+        "python": platform.python_version(),
+        "sqlite": sqlite3.sqlite_version,
+        "mcp": version("mcp"),
+        "lancedb": version("lancedb"),
+    }
+
+    def _health_state():
+        return {
+            "status": "stopping" if admission.shutting_down else "ok",
+            "mode": sdk_mode,
+            "runtime": runtime,
+            "max_active": max_active,
+            "max_queue": max_queue,
+            "format": fmt,
+            "pid": os.getpid(),
+            "token_source": tok_source,
+            "mutations_allowed": allow_mutations,
+            "shutting_down": admission.shutting_down,
+            "active_workers": admission.active_workers,
+            "admitted": admission.admitted,
+            "rejected_busy": admission.rejected_busy,
+            "rejected_shutdown": admission.rejected_shutdown,
+            "completed_workers": admission.completed_workers,
+            "cancelled_queued": admission.cancelled_queued,
+            "cancelled_active": admission.cancelled_active,
+        }
+
+    protected_asgi = BearerAndPolicyASGI(
+        base_asgi,
+        read_token=read_token,
+        admin_token=admin_token,
+        state_fn=_health_state,
+        allow_mutations=allow_mutations,
+    )
+
+    drain_result_holder: dict = {}
+
+    async def _serve():
+        config = uvicorn.Config(
+            protected_asgi,
+            host=host,
+            port=port,
+            log_level="warning",
+            access_log=False,
+            timeout_graceful_shutdown=graceful_shutdown_timeout,
+        )
+        server = uvicorn.Server(config)
+
+        async def _watch_stop():
+            while not stop_path.exists():
+                await asyncio.sleep(0.1)
+            admission.begin_shutdown()
+            tracer.emit("graceful_shutdown_requested")
+            # Brief drain-announcement window so /health reports 503 stopping
+            # and queued/new HTTP calls receive explicit shutting_down before socket close.
+            await asyncio.sleep(0.4)
+            server.should_exit = True
+
+        watcher_task = asyncio.create_task(_watch_stop())
+        try:
+            tracer.emit("server_ready", port=port, mode=sdk_mode)
+            await server.serve()
+            drain_res = await admission.drain(timeout=drain_timeout)
+            drain_result_holder.update(drain_res)
+            tracer.emit("server_stopped", **drain_res)
+        finally:
+            watcher_task.cancel()
+
+    try:
+        asyncio.run(_serve())
+    finally:
+        try:
+            lock_handle.close()
+        except Exception:
+            pass
+        for p in (lock_path, lock_path.with_suffix(".meta.json")):
+            if p.exists():
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+    if drain_result_holder.get("forced_timeout"):
+        raise SystemExit(2)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="FlyingRAG Persistent Loopback MCP Service")
+    ap.add_argument("--port", type=int, default=_env_int("FLYING_RAG_MCP_PORT", 18091))
+    ap.add_argument("--sdk-mode", choices=["P1", "P2"], default=os.environ.get("FLYING_RAG_MCP_SDK", "P2"))
+    ap.add_argument("--format", choices=["S1", "compact", "S2"], default=os.environ.get("FLYING_RAG_MCP_FORMAT", "S1"))
+    ap.add_argument("--max-active", type=int, default=_env_int("FLYING_RAG_MCP_MAX_ACTIVE", 1))
+    ap.add_argument("--max-queue", type=int, default=_env_int("FLYING_RAG_MCP_MAX_QUEUE", 2))
+    ap.add_argument("--allow-mutations", action="store_true", default=False)
+    ap.add_argument("--drain-timeout", type=float, default=15.0)
+    ap.add_argument("--graceful-shutdown-timeout", type=float, default=3.0)
+    ap.add_argument("--state-dir", default=os.environ.get("FLYING_RAG_MCP_STATE_DIR", ""))
+    ap.add_argument("--lock-file", default=os.environ.get("FLYING_RAG_MCP_LOCK_FILE", ""))
+    ap.add_argument("--token-file", default=os.environ.get("FLYING_RAG_MCP_TOKEN_FILE", ""))
+    ap.add_argument("--stop-file", default=os.environ.get("FLYING_RAG_MCP_STOP_FILE", ""))
+    ap.add_argument("--trace-file", default=os.environ.get("FLYING_RAG_MCP_TRACE_FILE", ""))
+    ap.add_argument("--log-file", default=os.environ.get("FLYING_RAG_MCP_LOG_FILE", ""))
+    ap.add_argument("--config", default="")
+    ap.add_argument("--extra-pythonpath", default="")
+    ap.add_argument("--readonly-lancedb", action="store_true", default=False)
+    args = ap.parse_args()
+
+    serve_persistent(
+        port=args.port,
+        sdk_mode=args.sdk_mode,
+        fmt=args.format,
+        max_active=args.max_active,
+        max_queue=args.max_queue,
+        allow_mutations=args.allow_mutations,
+        drain_timeout=args.drain_timeout,
+        graceful_shutdown_timeout=args.graceful_shutdown_timeout,
+        state_dir=Path(args.state_dir) if args.state_dir else None,
+        lock_file=Path(args.lock_file) if args.lock_file else None,
+        token_file=Path(args.token_file) if args.token_file else None,
+        stop_file=Path(args.stop_file) if args.stop_file else None,
+        trace_file=Path(args.trace_file) if args.trace_file else None,
+        log_file=Path(args.log_file) if args.log_file else None,
+        readonly_lancedb=args.readonly_lancedb,
+    )
+
+
+if __name__ == "__main__":
+    main()

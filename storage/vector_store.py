@@ -1,11 +1,15 @@
 from __future__ import annotations
 import sys
+import re
+from contextlib import closing
 import sqlite3
+import threading
 import yaml
 from pathlib import Path
 import numpy as np
 import pyarrow as pa
 from embedder.client import _DEFAULT_PROVIDER
+from storage.fts_index import LANGUAGE as FTS_LANGUAGE, maintain_fts_index
 
 def load_config():
     from config_loader import load_config as _load
@@ -30,20 +34,42 @@ def _get_sqlite_path() -> Path:
     return path if path.is_absolute() else (ROOT / path)
 
 _DB_CACHE = {}
+_CACHE_LOCK = threading.RLock()
+
+
+def _normalize_db_key(db_path: Path) -> str:
+    """Canonical string key for LanceDB connection cache."""
+    return str(Path(db_path).resolve(strict=False))
+
+
+def close_handles(db_path: Path | None = None) -> int:
+    """Release cached LanceDB connection handles safely under cache lock."""
+    with _CACHE_LOCK:
+        if db_path is None:
+            removed = len(_DB_CACHE)
+            _DB_CACHE.clear()
+            return removed
+        key = _normalize_db_key(db_path)
+        if key in _DB_CACHE:
+            _DB_CACHE.pop(key, None)
+            return 1
+        return 0
+
 
 def _get_table(db_path: Path, dim: int | None = None):
     import lancedb
     if dim is None:
         dim = _DEFAULT_PROVIDER.get_dimension()
+    db_path = Path(db_path)
     db_path.mkdir(parents=True, exist_ok=True)
-    
-    db_key = str(db_path)
-    if db_key not in _DB_CACHE:
-        _DB_CACHE[db_key] = lancedb.connect(db_key)
-    db = _DB_CACHE[db_key]
-    
+
+    db_key = _normalize_db_key(db_path)
     table_name = f"documents_{dim}"
-    
+    with _CACHE_LOCK:
+        if db_key not in _DB_CACHE:
+            _DB_CACHE[db_key] = lancedb.connect(db_key)
+        db = _DB_CACHE[db_key]
+
     schema = pa.schema([
         pa.field("chunk_id",    pa.string()),
         pa.field("doc_id",      pa.string()),
@@ -58,10 +84,13 @@ def _get_table(db_path: Path, dim: int | None = None):
         pa.field("namespace",   pa.string()),
         pa.field("parent_id",   pa.string()),
     ])
-    
-    if table_name not in db.table_names():
-        return db, db.create_table(table_name, schema=schema)
-    return db, db.open_table(table_name)
+
+    with _CACHE_LOCK:
+        if table_name not in db.table_names():
+            return db, db.create_table(table_name, schema=schema)
+        # Always open table fresh from the cached connection so multi-component
+        # writes (new LanceDB versions) are immediately visible.
+        return db, db.open_table(table_name)
 
 def get_chunk_vector(db_path: Path, chunk_id: str, dim: int | None = None) -> list[float] | None:
     try:
@@ -74,12 +103,6 @@ def get_chunk_vector(db_path: Path, chunk_id: str, dim: int | None = None) -> li
     except Exception:
         pass
     return None
-
-# Language of the corpus, for the lexical channel's stemmer and stop
-# words. ascii_folding is off: it is for Latin diacritics and has
-# nothing useful to do with Cyrillic.
-FTS_LANGUAGE = "Russian"
-
 
 DEFAULT_FUSION = "linear"
 
@@ -112,27 +135,13 @@ def build_fusion_reranker(mode: str, alpha: float):
             "linear_combination", "linear_combination")
 
 
-def ensure_fts_index(db_path: Path, dim: int | None = None) -> bool:
-    try:
-        if dim is None:
-            dim = _DEFAULT_PROVIDER.get_dimension()
-        _, table = _get_table(db_path, dim)
-        # The corpus is Russian; create_fts_index defaults to an English
-        # stemmer and English stop words. Every inflected form then became its
-        # own token, and on the live index the top-40 for "воздуховод" and
-        # "воздуховодов" shared nothing at all — the lexical half of the hybrid
-        # was matching one form instead of the word. Russian inflects across
-        # six cases and two numbers, so most of that channel was idle.
-        table.create_fts_index(
-            "text", replace=True, language=FTS_LANGUAGE,
-            stem=True, remove_stop_words=True, ascii_folding=False,
-        )
-        print(f"[vector_store] FTS index created/updated for dim {dim} "
-              f"({FTS_LANGUAGE})", file=sys.stderr)
-        return True
-    except Exception as e:
-        print(f"[vector_store] FTS index WARN: {e}", file=sys.stderr)
-        return False
+def ensure_fts_index(db_path: Path, dim: int | None = None, *, mode: str = "create") -> bool:
+    """Writer entry point used after ingestion and by explicit maintenance."""
+    if dim is None:
+        dim = _DEFAULT_PROVIDER.get_dimension()
+    maintain_fts_index(db_path, dim, mode=mode)
+    return True
+
 
 def upsert_chunks(db_path: Path, chunks: list, embeddings: list, dim: int | None = None) -> int:
     if not chunks:
@@ -299,6 +308,16 @@ def search(
     score_kind = "unknown"
     degraded_reason = ""
 
+    lexical_mode = None
+    if alpha < 1 and query_text and re.search(r'"[^"]+"', query_text):
+        indexes = table.list_indices()
+        if any(index.name == "text_idx" and index.index_type == "FTS"
+               and (index.index_details or {}).get("with_position") is False for index in indexes):
+            query_text = re.sub(r'"([^"]+)"', r"\1", query_text)
+            lexical_mode = "terms_without_positions"
+            if trace is not None:
+                trace["lexical_match_mode"] = lexical_mode
+
     # ROUTE 1: Pure FTS (alpha == 0.0)
     if alpha == 0.0:
         if not query_text:
@@ -346,6 +365,7 @@ def search(
                 trace["hybrid_requested"] = False
                 trace["degraded"] = True
                 trace["degraded_reason"] = degraded_reason
+                trace["status"] = "error"
             return []
 
         try:
@@ -372,6 +392,7 @@ def search(
             trace["score_kind"] = score_kind
             trace["hybrid_requested"] = False
             trace["degraded"] = bool(degraded_reason and degraded_reason != "dense_returned_empty")
+            trace["status"] = "error" if trace["degraded"] else ("ok" if rows else "empty")
             trace["degraded_reason"] = degraded_reason
 
     # ROUTE 3: Hybrid Search (0.0 < alpha < 1.0)
@@ -385,6 +406,7 @@ def search(
                 trace["hybrid_requested"] = True
                 trace["degraded"] = True
                 trace["degraded_reason"] = degraded_reason
+                trace["status"] = "error"
             return []
 
         try:
@@ -434,7 +456,8 @@ def search(
             trace["fusion"] = fusion
             trace["score_kind"] = score_kind
             trace["hybrid_requested"] = True
-            trace["degraded"] = bool(channels == ["dense"])
+            trace["degraded"] = bool(degraded_reason)
+            trace["status"] = "error" if degraded_reason.startswith("dense_fallback_failed") else ("ok" if rows else "empty")
             trace["degraded_reason"] = degraded_reason
 
     seen_parents = set()
@@ -452,26 +475,32 @@ def search(
     hydration_error = ""
     if sqlite_path.exists():
         try:
-            with sqlite3.connect(sqlite_path) as conn:
+            with closing(sqlite3.connect(sqlite_path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
                 p_ids = [r.get("parent_id") for r in deduped_rows[:top_k] if r.get("parent_id")]
                 if p_ids:
                     placeholders = ",".join("?" for _ in p_ids)
                     cursor = conn.execute(
-                        f"SELECT parent_id, parent_text FROM parent_chunks WHERE parent_id IN ({placeholders})",
+                        f"SELECT parent_id, source_path, parent_text FROM parent_chunks WHERE parent_id IN ({placeholders})",
                         p_ids
                     )
-                    parent_texts = {row[0]: row[1] for row in cursor.fetchall()}
+                    parent_texts = {row[0]: (row[1], row[2]) for row in cursor.fetchall()}
         except Exception as e:
-            hydration_error = f"{type(e).__name__}: {e}"
+            hydration_error = type(e).__name__
             print(f"[vector_store] Error fetching parents from SQLite: {e}", file=sys.stderr)
     else:
-        hydration_error = f"metadata db not found: {sqlite_path}"
+        hydration_error = "metadata_db_missing"
 
     out = []
+    source_mismatch = 0
     for r in deduped_rows[:top_k]:
-        p_id = r.get("parent_id")
-        parent_text = parent_texts.get(p_id) if p_id else None
-        out.append(build_search_result(r, parent_text=parent_text))
+        parent = parent_texts.get(r.get("parent_id"))
+        if parent and parent[0] != r.get("source_path"):
+            source_mismatch += 1
+            parent = None
+        hit = build_search_result(r, parent_text=parent[1] if parent else None)
+        if lexical_mode:
+            hit["lexical_match_mode"] = lexical_mode
+        out.append(hit)
 
     if trace is not None:
         # Serving a child chunk where a parent exists is a real loss of context,
@@ -480,6 +509,7 @@ def search(
         trace["parent_hydration"] = {
             "requested": len(out),
             "hydrated": hydrated,
+            "source_mismatch": source_mismatch,
             "fell_back_to_child": len(out) - hydrated,
             "error": hydration_error,
         }

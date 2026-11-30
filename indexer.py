@@ -347,9 +347,10 @@ def main() -> None:
     if total > 0:
         try:
             from storage.vector_store import ensure_fts_index
-            ensure_fts_index(lance_path)
+            ensure_fts_index(lance_path, mode="refresh")
         except Exception as fe:
-            log(f"[indexer] FTS index update WARN: {fe}")
+            update_indexing_progress(meta_path, str(target), len(files), len(files), "failed", str(fe))
+            raise
 
     update_indexing_progress(meta_path, str(target), len(files), len(files), "completed", "")
     duration = int(time.time() - t0)

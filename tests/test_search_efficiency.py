@@ -19,6 +19,9 @@ class SearchEfficiencyTests(unittest.TestCase):
             return [[1.0, 0.0] for _ in texts]
 
         class FakeProvider:
+            def get_dimension(self):
+                return 2
+
             def get_model_name(self):
                 return "fake-model"
 
@@ -27,7 +30,7 @@ class SearchEfficiencyTests(unittest.TestCase):
                 self.db_path = db_path
                 self.corpus_generation = corpus_generation
 
-            def lookup(self, query, embedding, scope_key):
+            def lookup_exact(self, query, scope_key):
                 return None
 
             def store(self, query, embedding, results, scope_key):
@@ -51,6 +54,10 @@ class SearchEfficiencyTests(unittest.TestCase):
         result = {"chunk_id": "c1", "doc_id": "d1", "text": "answer", "source_path": "a.pdf", "score": 0.9}
 
         with tempfile.TemporaryDirectory() as tmp:
+            from storage.metadata_db import init_db
+            from storage.index_manifest import build_manifest, write_manifest
+            init_db(Path(tmp) / "metadata.db")
+            write_manifest(Path(tmp) / "lancedb", build_manifest(model="fake-model", dimension=2, chunker="fixture"))
             with patch.object(tools, "_db_paths", return_value=(Path(tmp) / "lancedb", Path(tmp) / "metadata.db")):
                 with patch.object(tools, "_cfg", return_value={"retrieval": {"auto_rerank": False}}):
                     with patch("embedder.client._DEFAULT_PROVIDER", FakeProvider()):

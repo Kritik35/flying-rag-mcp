@@ -69,7 +69,7 @@ def _to_number(value: Any) -> Optional[float]:
         return None
     if isinstance(value, (int, float)):
         f = float(value)
-        return None if math.isnan(f) else f
+        return f if math.isfinite(f) else None
     s = str(value).strip()
     if not s:
         return None
@@ -90,7 +90,8 @@ def _to_number(value: Any) -> Optional[float]:
     elif tok.count(".") > 1:                     # 1.234.567 -> thousands
         tok = tok.replace(".", "")
     try:
-        return float(tok)
+        number = float(tok)
+        return number if math.isfinite(number) else None
     except ValueError:
         return None
 
@@ -1132,18 +1133,33 @@ def sum_table_values(
     # Когда поле названо явно, подменять его нельзя: на `field="amount"` при
     # `amount=0, qty=7` возвращалось `field=qty, total=7, status=VERIFIED` —
     # арифметика верная, вопрос другой. Метры вместо рублей.
-    if (not numbers or sum(numbers) == 0) and sel_field != "qty" and field is None:
+    if (not numbers or (len(numbers) == len(matched_rows) and not any(numbers))) and sel_field != "qty" and field is None:
         alt = _collect("qty")
         if alt and sum(alt) != 0:
             numbers, used_field, fallback_from = alt, "qty", sel_field
 
-    if not numbers or (field is not None and sum(numbers) == 0):
+    if not numbers:
         return {"matched": True, "operation": "list", "field": sel_field,
-                "reason": f"matched rows have no non-zero numeric '{sel_field}'",
+                "reason": f"matched rows have no numeric '{sel_field}'",
                 "count": len(matched_rows),
                 "sources": [Path(s).name for s in sources],
                 "coverage": coverage,
                 "rows": [_row_preview(r) for r in matched_rows[:max_rows]]}
+
+    coverage["missing_numeric_cells"] = len(matched_rows) - len(numbers)
+    complete = complete and coverage["missing_numeric_cells"] == 0
+    if used_field == "qty":
+        units = {
+            str(row.get("unit") or "").strip().casefold().rstrip(".")
+            for row in matched_rows if _as_num(row.get(used_field)) is not None
+        }
+        if "" in units or len(units) > 1:
+            return {
+                "matched": True, "operation": "list", "status": "PARTIAL",
+                "field": used_field, "reason": "incompatible_or_missing_units",
+                "units": sorted(units), "coverage": coverage,
+                "rows": [_row_preview(r) for r in matched_rows[:max_rows]],
+            }
 
     total = sum(numbers)
     return {
@@ -1166,8 +1182,6 @@ def sum_table_values(
 
 
 def _as_num(v: Any) -> Optional[float]:
-    if isinstance(v, (int, float)) and not (isinstance(v, float) and math.isnan(v)):
-        return float(v)
     return _to_number(v)
 
 

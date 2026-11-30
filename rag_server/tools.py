@@ -1,5 +1,7 @@
 from __future__ import annotations
 import sys
+import hashlib
+import json
 import threading
 from pathlib import Path
 import yaml
@@ -102,7 +104,7 @@ def build_search_scope_key(
     parts = [
         model_name,
         f"corpus:{corpus_generation}",
-        "retrieval-quality-v10-enr",
+        "retrieval-quality-v12-numeric-evidence",
         route or "",
         dataset or "",
         folder_filter or "",
@@ -283,13 +285,15 @@ def merge_search_traces(sub_traces: list[dict], subquery_count: int) -> dict:
         "fusion": fusion,
         "score_kind": score_kind,
         "subqueries": subquery_count,
-        "degraded": bool(degraded),
+        "degraded": bool(degraded or hydration_errors or fell_back),
+        "lexical_match_modes": sorted({s["lexical_match_mode"] for s in sub_traces if s.get("lexical_match_mode")}),
         "degraded_reason": degraded[0].get("degraded_reason", "") if degraded else "",
         "degraded_subqueries": len(degraded),
         "status": overall_status,
         "parent_hydration": {
             "hydrated": hydrated,
             "fell_back_to_child": fell_back,
+            "source_mismatch": sum(s.get("parent_hydration", {}).get("source_mismatch", 0) for s in sub_traces),
             "error": hydration_errors[0] if hydration_errors else "",
         },
     }
@@ -339,7 +343,17 @@ def search_documents(
     lance_path, meta_path = _db_paths()
     top_k = max(1, min(top_k, 20))
 
-    corpus_generation = str(get_corpus_generation(meta_path))
+    import sqlite3
+    from rag_server.norm_resolver import get_norm_registry
+    try:
+        corpus_generation = str(get_corpus_generation(meta_path))
+        norm_reg = get_norm_registry(meta_path)
+        multi_res = norm_reg.resolve_all(query)
+    except (sqlite3.Error, OSError):
+        return blocked_result(
+            "metadata_unavailable", "Не удалось прочитать реестр документов.",
+            "Проверьте доступность базы метаданных.", debug=debug,
+        )
     focus_max_docs = max(1, int((_cfg().get("retrieval") or {}).get("focus_max_docs", 3)))
     named_norm_guard = bool((_cfg().get("retrieval") or {}).get("named_norm_guard", False))
     cache = SemanticCache(db_path=str(meta_path), corpus_generation=corpus_generation)
@@ -352,9 +366,6 @@ def search_documents(
     cache_hit = False
 
     # ── Exact Norm Resolution (ENR) ──────────────────────────────────────────
-    from rag_server.norm_resolver import get_norm_registry
-    norm_reg = get_norm_registry(meta_path)
-    multi_res = norm_reg.resolve_all(query)
 
     if multi_res.overall_status == "norm_not_found":
         absent_names = [r.target.raw_match for r in multi_res.resolutions if r.status == "norm_absent_from_corpus"]
@@ -389,10 +400,15 @@ def search_documents(
             "action": "document_not_in_corpus",
         }]
 
+    if not multi_res.target_source_paths and any(r.status == "edition_unverified" for r in multi_res.resolutions):
+        return blocked_result(
+            "edition_unverified", "Запрошенная редакция не подтверждена в корпусе.",
+            "Уточните редакцию или источник документа.", debug=debug,
+        )
     target_source_paths = multi_res.target_source_paths
     primary_norm = multi_res.primary_target
     target_clause = primary_norm.clause if primary_norm else None
-    target_clause_type = primary_norm.clause_type if primary_norm else None
+    unresolved_norms = [r.target.raw_match for r in multi_res.resolutions if not r.target_source_path]
 
     try:
         # ── deterministic scope routing (explicit args always win) ──────────
@@ -534,11 +550,14 @@ def search_documents(
             if any(r.status == "edition_unverified" for r in multi_res.resolutions):
                 retrieval_trace["edition_status"] = "edition_unverified"
             else:
-                retrieval_trace["edition_status"] = "verified"
+                retrieval_trace["edition_status"] = "partial" if unresolved_norms else "verified"
             results = (
                 result_lists[0]
                 if len(result_lists) == 1
-                else fuse_ranked_results(result_lists, limit=pool_size)
+                else fuse_ranked_results(
+                    result_lists, limit=pool_size,
+                    original_weight=2.0 if applied_dataset == "normative" and query_texts[0] == effective_query else 1.0,
+                )
             )
             quality_pool = apply_retrieval_quality(
                 effective_query, results, dataset=applied_dataset,
@@ -547,15 +566,26 @@ def search_documents(
                 target_clause=target_clause,
             )
 
-            if target_source_paths and target_clause:
-                clause_matches = norm_reg.extract_clause_from_doc(
-                    target_source_paths[0], target_clause,
-                    target_clause_type
+            verified_clauses = []
+            unresolved = list(unresolved_norms)
+            for resolution_index, resolution in enumerate(multi_res.resolutions):
+                target = resolution.target
+                if not target.clause or not resolution.target_source_path:
+                    continue
+                matches = norm_reg.extract_clause_from_doc(
+                    resolution.target_source_path, target.clause, target.clause_type
                 )
-                if clause_matches:
-                    best_c = clause_matches[0]
+                best_c = next((match for match in matches if match.is_header), None)
+                if resolution_index == 0:
+                    retrieval_trace["target_clause"] = target.clause
+                    retrieval_trace["clause_status"] = (
+                        best_c.context_status if best_c else
+                        matches[0].context_status if matches else "clause_not_found"
+                    )
+                if best_c:
                     clause_item = {
-                        "chunk_id": f"clause_{best_c.clause_num}",
+                        "chunk_id": (f"clause_{best_c.clause_num}" if len(multi_res.resolutions) == 1
+                                     else f"clause_{resolution_index}_{best_c.parent_id}_{best_c.clause_num}"),
                         "parent_id": best_c.parent_id,
                         "doc_id": "norm_clause",
                         "text": best_c.text,
@@ -575,10 +605,10 @@ def search_documents(
                             "clause_status": best_c.context_status,
                         }
                     }
-                    quality_pool.insert(0, clause_item)
+                    verified_clauses.append((target, clause_item))
                 else:
-                    retrieval_trace["clause_status"] = "clause_not_found"
-                    retrieval_trace["target_clause"] = target_clause
+                    unresolved.append(f"{target.raw_match} · {target.clause}")
+            quality_pool[:0] = [item for _, item in verified_clauses]
             decision = decide_rerank(
                 explicit_rerank=rerank, auto_enabled=auto_rerank,
                 plan=plan, quality_pool=quality_pool, top_k=top_k,
@@ -603,6 +633,19 @@ def search_documents(
                 quality_pool, max_docs=focus_max_docs, min_score=0.30, query=None
             )
             final = fill_to_top_k(focused or quality_pool, quality_pool, top_k)
+            if len(multi_res.resolutions) > 1:
+                # Reserve one slot per verified request in caller order, even when
+                # concentration or a reranker prefers one of the two documents.
+                reserved = [item for _, item in verified_clauses]
+                reserved_ids = {item["chunk_id"] for item in reserved}
+                extras = [item for item in final if item.get("chunk_id") not in reserved_ids]
+                if unresolved_norms:
+                    extras = [item for item in extras if item.get("source_path") in target_source_paths]
+                final = (reserved + extras)[:top_k]
+                unresolved.extend(f"{target.raw_match} · {target.clause}"
+                                  for target, _ in verified_clauses[top_k:])
+            if unresolved:
+                retrieval_trace["unresolved_targets"] = unresolved
             return final, plan, decision, retrieval_trace, rerank_trace
 
         # ── Embedding contract ──────────────────────────────────────────────
@@ -623,71 +666,16 @@ def search_documents(
                 debug=debug,
             )
 
-        def _cached_debug_payload(hit_obj, cache_type: str):
-            cached_res = hit_obj.results[:top_k]
-            cached_clause_status = None
-            if target_source_paths and target_clause:
-                clause_matches = norm_reg.extract_clause_from_doc(
-                    target_source_paths[0], target_clause, target_clause_type
-                )
-                cached_clause_status = clause_matches[0].context_status if clause_matches else "clause_not_found"
-
-            cached_edition_status = "edition_unverified" if any(r.status == "edition_unverified" for r in multi_res.resolutions) else "verified"
-
-            cached_trace = {
-                "status": "ok",
-                "route": route.route,
-                "reason": route.reason,
-                "confidence": route.confidence,
-                "matched_terms": list(route.matched_terms),
-                "inferred_dataset": route.inferred_dataset,
-                "inferred_folder_filter": route.inferred_folder_filter,
-                "applied_dataset": applied_dataset,
-                "applied_folder_filter": applied_folder,
-                "ambiguous": route.ambiguous,
-                "subqueries": [query],
-                "retrieval": {
-                    "channels": [cache_type],
-                    "score_kind": "cache",
-                    "cache_hit": True,
-                    "age_seconds": getattr(hit_obj, "age_seconds", 0),
-                    "similarity": getattr(hit_obj, "similarity", 1.0),
-                },
-                "clause_status": cached_clause_status,
-                "target_clause": target_clause,
-                "edition_status": cached_edition_status,
-                "norm_resolutions": [
-                    {
-                        "target": r.target.raw_match,
-                        "status": r.status,
-                        "warning": r.warning,
-                        "file_name": Path(r.target_source_path).name if r.target_source_path else None,
-                    }
-                    for r in multi_res.resolutions
-                ],
-                "embedding_contract": {
-                    "expected_model": contract_state.get("expected_model", ""),
-                    "actual_model": contract_state.get("actual_model", ""),
-                    "status": contract_state.get("status", "unchecked"),
-                    "manifest": manifest_status,
-                },
-                "rerank": {"decision": False, "decision_reason": "cache_hit"},
-                "crag": {"verdict": "correct", "confidence": 1.0, "reason": "cache_hit", "corrected": False},
-                "cache_hit": True,
-            }
-            return {"debug": cached_trace, "retrieval_trace": cached_trace, "results": cached_res, "visual": []}
-
-        # ── Fast Exact Cache Check (Zero-cost before embedding or search) ───
-        if use_cache and rerank is not True:
+        # Cached text cannot reconstruct visual hits or the original retrieval trace.
+        cache_text = use_cache and not (debug or include_visual or rerank is True or unresolved_norms or any(r.target.clause for r in multi_res.resolutions))
+        if cache_text:
+            from storage.vector_store import ANN_NPROBES, ANN_REFINE_FACTOR
+            identity = [query, _cfg().get("retrieval") or {}, ANN_NPROBES, ANN_REFINE_FACTOR]
+            key_bytes = json.dumps(identity, sort_keys=True, ensure_ascii=False).encode("utf-8")
+            scope_key += "|" + hashlib.sha256(key_bytes).hexdigest()
             hit = cache.lookup_exact(query, scope_key=scope_key)
             if hit:
-                print(
-                    f"[tools] exact cache hit age={hit.age_seconds:.0f}s",
-                    file=sys.stderr,
-                )
-                if not debug:
-                    return hit.results[:top_k]
-                return _cached_debug_payload(hit, "exact_cache")
+                return hit.results[:top_k]
 
         primary_embedding = None
         if effective_alpha == 0.0:
@@ -704,18 +692,6 @@ def search_documents(
                     debug=debug,
                 )
 
-            # ── Fuzzy Semantic Cache Check (Cosine similarity after embedding) ──
-            if use_cache and rerank is not True:
-                hit = cache.lookup(query, primary_embedding, scope_key=scope_key)
-                if hit:
-                    print(
-                        f"[tools] semantic cache hit sim={hit.similarity:.3f} age={hit.age_seconds:.0f}s",
-                        file=sys.stderr,
-                    )
-                    if not debug:
-                        return hit.results[:top_k]
-                    return _cached_debug_payload(hit, "semantic_cache")
-
         final, plan, rerank_decision, retrieval_info, rerank_info = _execute(
             query, first_embedding=primary_embedding
         )
@@ -729,7 +705,7 @@ def search_documents(
             hyde_on = _hyde_on()
         except Exception:
             hyde_on = False
-        if verdict.needs_correction and (route.route in _RETRY_AUGMENT or hyde_on):
+        if verdict.needs_correction and not retrieval_info.get("unresolved_targets") and (route.route in _RETRY_AUGMENT or hyde_on):
             retry_query = (f"{query} {_RETRY_AUGMENT[route.route]}"
                            if route.route in _RETRY_AUGMENT else query)
             # HyDE fires here (weak retrieval) so good queries stay fast.
@@ -755,14 +731,31 @@ def search_documents(
         if retrieval_info.get("status") == "error" and not final:
             reason = retrieval_info.get("degraded_reason", "retrieval_failed")
             return blocked_result(
-                "fts_error",
-                f"Search index error: {reason}",
-                "rebuild or reindex LanceDB table",
+                "fts_error" if reason.startswith("fts_") else "retrieval_backend_error",
+                "Поисковый канал не выполнил запрос.",
+                "Проверьте состояние поискового сервиса и индекса.",
                 debug=debug,
             )
 
-        if use_cache and final and not is_degraded and rerank_decision.reason != "forced":
-            cache.store(query, primary_embedding, final, scope_key=scope_key)
+        unresolved = retrieval_info.get("unresolved_targets", [])
+        if not unresolved and final and verdict.label == "correct" and applied_dataset == "normative":
+            from rag_server.crag import unconfirmed_quantities
+            missing = unconfirmed_quantities(query, final)
+            if missing:
+                from rag_server.crag import CragVerdict
+                verdict = CragVerdict("uncertain", 0.0, "quantity_not_confirmed_in_returned_text", False)
+                final = [dict(final[0], evidence_status="partial", unconfirmed_quantities=missing), *final[1:]]
+                retrieval_info["unconfirmed_quantities"] = missing
+        if unresolved:
+            from rag_server.crag import CragVerdict
+            verdict = CragVerdict("uncertain", 0.0, "requested_evidence_incomplete", False)
+            notice = {"evidence_status": "partial", "unresolved_targets": unresolved}
+            if final:
+                final = [dict(final[0], **notice), *final[1:]]
+            elif not debug:
+                final = [dict(notice, status="partial")]
+        if cache_text and final and not is_degraded and rerank_decision.reason != "forced":
+            cache.store(query, None, final, scope_key=scope_key)
 
         # ── ColPali visual hits (drawings) — kept OUT of the text results list
         # to preserve the result contract; surfaced via include_visual / debug
@@ -790,7 +783,7 @@ def search_documents(
             # A hybrid request served by the dense channel alone is degraded,
             # and the status has to say so — otherwise a broken FTS index and a
             # healthy contour produce identical traces.
-            "status": "degraded" if retrieval_info.get("degraded") else "ok",
+            "status": "partial" if unresolved or retrieval_info.get("unconfirmed_quantities") else ("degraded" if retrieval_info.get("degraded") else "ok"),
             "route": route.route,
             "reason": route.reason,
             "confidence": route.confidence,
@@ -838,9 +831,8 @@ def search_documents(
         trace["visual_hits"] = visual_hits
         return {"debug": trace, "results": final, "visual": visual_hits}
     except Exception as e:
-        if debug:
-            return {"debug": {"error": str(e)}, "results": []}
-        return [{"error": str(e)}]
+        return blocked_result("retrieval_backend_error", "Не удалось выполнить поиск.",
+                              "Проверьте локальный журнал сервиса.", debug=debug)
 
 
 def search_rules(
@@ -1209,7 +1201,7 @@ def get_tool_definitions() -> list[dict]:
                         "type": ["boolean", "null"],
                         "description": "Enable LLM reranking: true=force, false=off, null/omitted=auto by config",
                     },
-                    "alpha":         {"type": "number",  "description": "Vector search weight (optional, default 0.7)"},
+                    "alpha":         {"type": "number",  "description": "Vector search weight. Omit for automatic routing (0.25 for exact identifiers, otherwise 0.7). Explicit weights override routing."},
                     "use_cache":     {"type": "boolean", "description": "Use semantic query cache (optional, default true)"},
                     "debug":         {"type": "boolean", "description": "Return routing/retrieval debug trace (optional, default false)"},
                     "include_visual": {"type": "boolean", "description": "Also return ColPali drawing hits as {results, visual} (optional, default false)"},

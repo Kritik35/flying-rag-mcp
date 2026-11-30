@@ -14,6 +14,8 @@ Design notes:
 """
 from __future__ import annotations
 
+import re
+from decimal import Decimal
 from dataclasses import dataclass
 
 CORRECT_MIN = 0.55
@@ -27,6 +29,42 @@ class CragVerdict:
     confidence: float     # top result score (0..1)
     reason: str
     needs_correction: bool
+
+
+# A high retrieval score alone cannot confirm a stated measurement. Only flag
+# literal conditions that are absent from every returned passage.
+_MEASURE = re.compile(
+    r"(?<![\w.,/+-])(\d+(?:[.,]\d+)?)\s*(мм|см|км|м|кпа|па|%|°\s*[cс])"
+    r"(?![\w²³/])", re.IGNORECASE,
+)
+_FRACTION = r"0[.,]\d+"
+_RATIO_PAIR = re.compile(rf"(?<![\w.,])({_FRACTION})\s+(?:и\s+|или\s+)?({_FRACTION})(?![\w.,])", re.I)
+_NUMBER = re.compile(r"(?<![\w.,])(\d+(?:[.,]\d+)?)(?![\w]|[.,]\d)")
+_UNITS = {"мм": ("mm", 1), "см": ("mm", 10), "м": ("mm", 1000), "км": ("mm", 1000000),
+          "па": ("Pa", 1), "кпа": ("Pa", 1000), "%": ("%", 1), "°с": ("C", 1), "°c": ("C", 1)}
+
+def _measurements(text):
+    for match in _MEASURE.finditer(text):
+        unit = "".join(match[2].lower().split())
+        dimension, scale = _UNITS[unit]
+        yield (dimension, Decimal(match[1].replace(",", ".")) * scale), match[0].strip()
+
+def unconfirmed_quantities(query, results):
+    requested = dict(_measurements(query))
+    # Two standalone fractional alternatives can be given without a unit.
+    # Keep them as a group: either spelling in the passages corroborates it.
+    pairs = list(_RATIO_PAIR.finditer(query))
+    if not requested and not pairs:
+        return []
+    passages = "\n".join(str(hit.get("text") or "") for hit in results)
+    found = {key for key, _ in _measurements(passages)}
+    missing = [label for key, label in requested.items() if key not in found]
+    if pairs:
+        values = {Decimal(m[1].replace(",", ".")) for m in _NUMBER.finditer(passages)}
+        for pair in pairs:
+            if not any(Decimal(v.replace(",", ".")) in values for v in pair.groups()):
+                missing.append(pair[0])
+    return missing
 
 
 def grade_retrieval(

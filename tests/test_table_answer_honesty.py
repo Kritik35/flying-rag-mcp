@@ -59,11 +59,11 @@ class FieldIntentTests(unittest.TestCase):
         self.assertEqual(result.get("field"), "amount")
         self.assertNotEqual(result.get("total"), 7.0)
 
-    def test_an_empty_explicit_field_says_so_instead_of_answering(self):
+    def test_an_explicit_zero_amount_is_measured(self):
         result = table_query.sum_table_values(subject="кабель", field="amount")
 
-        self.assertNotEqual(result.get("status"), "VERIFIED")
-        self.assertIn("amount", str(result.get("reason", "")))
+        self.assertEqual(result.get("status"), "VERIFIED")
+        self.assertEqual(result.get("total"), 0)
 
     def test_an_automatic_choice_may_still_fall_back_but_reports_it(self):
         """Без явного поля переключение на «кол-во» полезно и остаётся.

@@ -98,11 +98,7 @@ def _open_db(db_path: str | Path, readonly: bool = True) -> Optional[sqlite3.Con
         return None
     try:
         if readonly:
-            posix_path = p.as_posix()
-            if not posix_path.startswith("/"):
-                posix_path = "/" + posix_path
-            uri = f"file://{posix_path}?mode=ro"
-            con = sqlite3.connect(uri, uri=True, timeout=10.0)
+            con = sqlite3.connect(p.as_uri() + "?mode=ro", uri=True, timeout=10.0)
             con.execute("PRAGMA busy_timeout = 10000")
             con.execute("PRAGMA query_only = ON")
             return con
@@ -110,15 +106,8 @@ def _open_db(db_path: str | Path, readonly: bool = True) -> Optional[sqlite3.Con
             con = sqlite3.connect(str(p), timeout=10.0)
             con.execute("PRAGMA busy_timeout = 10000")
             return con
-    except Exception:
-        try:
-            con = sqlite3.connect(str(p), timeout=10.0)
-            con.execute("PRAGMA busy_timeout = 10000")
-            if readonly:
-                con.execute("PRAGMA query_only = ON")
-            return con
-        except Exception:
-            return None
+    except sqlite3.Error:
+        return None
 
 
 def parse_all_norm_queries(query: str) -> List[NormRef]:
@@ -127,6 +116,10 @@ def parse_all_norm_queries(query: str) -> List[NormRef]:
     if not q:
         return []
 
+    # Canonicalize visual look-alikes only in a designation prefix before a number.
+    q = re.sub(r"(?<!\w)[CС][ПP](?=\s*\d)", "СП ", q, flags=re.I)
+    q = re.sub(r"(?<!\w)[ГG][ОO][СC][ТT](?=\s|\d)", "ГОСТ ", q, flags=re.I)
+    q = re.sub(r"\bГОСТ\s+[PР](?=\s*\d)", "ГОСТ Р ", q, flags=re.I)
     clause = None
     clause_type = None
     c_match = CLAUSE_RE.search(q)
@@ -173,11 +166,34 @@ def parse_all_norm_queries(query: str) -> List[NormRef]:
                     clause_type=clause_type,
                     raw_match=f"{canonical_prefix} {full_num}"
                 )
-                if not any(x[1].prefix == ref.prefix and x[1].number == ref.number for x in found_with_pos):
-                    found_with_pos.append((m.start(), ref))
+                found_with_pos.append((m.start(), ref))
 
     found_with_pos.sort(key=lambda x: x[0])
-    return [x[1] for x in found_with_pos]
+    if len(found_with_pos) > 1:
+        for _, ref in found_with_pos:
+            ref.clause = ref.clause_type = None
+        for clause_match in CLAUSE_RE.finditer(q):
+            following = next((i for i, (pos, _) in enumerate(found_with_pos)
+                              if pos >= clause_match.end()), len(found_with_pos))
+            previous = following - 1
+            prefix = following < len(found_with_pos) and not q[
+                clause_match.end():found_with_pos[following][0]
+            ].strip()
+            # In "СП A п. 4.1 и п. 9.2 СП B" the conjunction separates
+            # the second clause from A. A trailing clause stays with A.
+            separated = previous < 0 or re.search(
+                r"(?:\b(?:и|или|по|согласно)|[,;])\s*$",
+                q[found_with_pos[previous][0]:clause_match.start()], re.I,
+            )
+            idx = following if prefix and separated else max(0, previous)
+            ref = found_with_pos[idx][1]
+            if ref.clause is None:
+                ref.clause = clause_match.group("num")
+                ref.clause_type = clause_match.group("type").lower()
+    unique = {}
+    for _, ref in found_with_pos:
+        unique.setdefault((ref.prefix, ref.number, ref.year, ref.clause, ref.clause_type), ref)
+    return list(unique.values())
 
 
 def parse_norm_query(query: str) -> Optional[NormRef]:
@@ -203,7 +219,7 @@ class NormRegistry:
     def _get_current_generation(self) -> str:
         con = _open_db(self.db_path)
         if con is None:
-            return "default"
+            raise sqlite3.OperationalError("norm registry unavailable")
         try:
             row = con.execute("SELECT value FROM runtime_state WHERE key = 'corpus_generation'").fetchone()
             return str(row[0]) if row else "default"
@@ -219,7 +235,7 @@ class NormRegistry:
 
         con = _open_db(self.db_path)
         if con is None:
-            return
+            raise sqlite3.OperationalError("norm registry unavailable")
 
         self.corpus_generation = current_gen
         self.doc_records = []
@@ -297,10 +313,6 @@ class NormRegistry:
             parents = [r[0] for r in cur.fetchall()]
             combined_intro = " ".join(parents)
             if combined_intro:
-                if not rec.get("edition_year"):
-                    dates = re.findall(r"\b(?:от\s+)?\d{1,2}\s+[а-я]+\s+(\d{4})\s*г?\.", combined_intro, re.IGNORECASE)
-                    if dates:
-                        rec["edition_year"] = dates[0]
                 amends = re.findall(r"(?:Изменени[яе]\s*N?\s*\d+|в\s*ред\.\s*Изменени[яе]\s*N?\s*\d+[^)]*)", combined_intro, re.IGNORECASE)
                 rec["amendments"] = [a.strip() for a in amends[:3]]
                 # Check cancellation in intro text
@@ -352,26 +364,29 @@ class NormRegistry:
             def sort_key(doc):
                 is_deriv = doc["is_derivative"]
                 ed_yr = doc.get("edition_year") or ""
-                target_yr_match = (ed_yr == target.year) if (target.year and ed_yr) else True
+                target_yr_match = not target.year or ed_yr == target.year
                 in_force = doc.get("confirmed_in_force", False)
-                return (not is_deriv, target_yr_match, in_force, ed_yr)
+                return (target_yr_match, not is_deriv, in_force, ed_yr)
 
             sorted_candidates = sorted(candidates, key=sort_key, reverse=True)
             primary_doc = sorted_candidates[0]
-            target_paths.append(primary_doc["source_path"])
+            path = primary_doc["source_path"]
 
             status = "found"
             warning = ""
-            if target.year and primary_doc.get("edition_year") and primary_doc["edition_year"] != target.year:
+            if target.year and (primary_doc.get("edition_year") != target.year or primary_doc["is_derivative"]):
                 status = "edition_unverified"
-                warning = f"Запрошена редакция {target.year}, в корпусе используется редакция {primary_doc['edition_year']}"
+                warning = f"Редакция {target.year} не подтверждена в корпусе"
+                path = None
+            else:
+                target_paths.append(path)
 
             resolutions.append(SingleNormResolution(
                 target=target,
                 status=status,
                 candidates=sorted_candidates,
                 warning=warning,
-                target_source_path=primary_doc["source_path"]
+                target_source_path=path
             ))
 
         found_count = sum(1 for r in resolutions if r.status in ("found", "edition_unverified"))
@@ -425,10 +440,14 @@ class NormRegistry:
 
         try:
             cur = con.cursor()
-            cur.execute(
-                "SELECT parent_id, parent_text FROM parent_chunks WHERE source_path = ?",
-                (source_path,)
-            )
+            sql = "SELECT parent_id, parent_text FROM parent_chunks WHERE source_path = ?"
+            params = [source_path]
+            # The header matcher requires this literal sequence for numeric clauses.
+            # Case folding of appendix letters stays with the Unicode-aware matcher below.
+            if re.fullmatch(r"[0-9]+(?:[.\-][0-9]+)*", clause_num):
+                sql += " AND instr(parent_text, ?) > 0"
+                params.append(clause_num)
+            cur.execute(sql, params)
             rows = cur.fetchall()
         finally:
             con.close()
@@ -439,8 +458,8 @@ class NormRegistry:
             if not m:
                 continue
 
-            pos = m.start()
-            match_line = p_text[pos:p_text.find("\n", pos) if "\n" in p_text[pos:] else len(p_text)]
+            pos = m.start() + len(m.group()) - len(m.group().lstrip())
+            match_line = p_text[pos:].splitlines()[0]
             
             # 1. Table of Contents detection: dot leaders or trailing page numbers
             is_toc = bool(re.search(r"(?:\.{2,}|\s{4,})\s*\d+\s*$", match_line.strip()))

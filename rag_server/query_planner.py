@@ -287,17 +287,22 @@ def _merge_key(item: dict) -> str:
     return f"text:{source}:{text}"
 
 
-def fuse_ranked_results(result_lists: list[list[dict]], limit: int, k: int = 60) -> list[dict]:
+def fuse_ranked_results(result_lists: list[list[dict]], limit: int, k: int = 60, *, original_weight: float = 1.0) -> list[dict]:
     """Fuse several ranked retrieval lists with Reciprocal Rank Fusion."""
     if not result_lists:
         return []
 
     merged: dict[str, dict] = {}
     for query_index, results in enumerate(result_lists):
+        seen = set()
         for rank, raw in enumerate(results, start=1):
             key = _merge_key(raw)
+            if key in seen:
+                continue
+            seen.add(key)
             base = float(raw.get("score") or 0.0)
-            rrf = 1.0 / (k + rank)
+            weight = original_weight if query_index == 0 else 1.0
+            rrf = weight / (k + rank)
             if key not in merged:
                 item = deepcopy(raw)
                 item["_fusion_score"] = 0.0

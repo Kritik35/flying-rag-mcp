@@ -1,5 +1,6 @@
 from __future__ import annotations
 import asyncio
+import inspect
 import json
 import logging
 import re
@@ -11,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 import mcp.types as types
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
+from jsonschema.validators import validator_for
 
 from rag_server.tools import (
     get_tool_definitions, search_documents, list_indexed, reindex_path,
@@ -32,7 +34,7 @@ import rag_server.query_router
 import storage.source_focus
 import rag_server.norm_resolver
 
-app = Server("flying-rag")
+
 logger = logging.getLogger(__name__)
 _ABS_PATH_RE = re.compile(
     r"(?:(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\"'\r\n,}\]]*?\.[A-Za-z0-9]{1,12}"
@@ -91,7 +93,7 @@ def _dispatch(name: str, arguments: dict):
             top_k=int(arguments.get("top_k", 5)),
             dataset=arguments.get("dataset"),
             rerank=rerank,
-            alpha=float(arguments.get("alpha", 0.7)),
+            alpha=float(arguments["alpha"]) if "alpha" in arguments else None,
             use_cache=bool(arguments.get("use_cache", True)),
             debug=bool(arguments.get("debug", False)),
             include_visual=bool(arguments.get("include_visual", False)),
@@ -152,6 +154,12 @@ def _dispatch(name: str, arguments: dict):
             top_k=int(arguments.get("top_k", 5)),
         )
     elif name == "reindex_path":
+        from rag_server.security import AUTH_ROLE_CTX, PERSISTENT_MODE_CTX, SERVICE_MUTATIONS_CTX
+        if PERSISTENT_MODE_CTX.get():
+            if not SERVICE_MUTATIONS_CTX.get():
+                return {"status": "error", "message": "Mutations disabled by persistent service policy."}
+            if AUTH_ROLE_CTX.get() != "admin":
+                return {"status": "error", "message": "Forbidden: read token cannot invoke mutating tool 'reindex_path'."}
         return reindex_path(
             path=arguments["path"],
             force=bool(arguments.get("force", False)),
@@ -166,34 +174,70 @@ def _dispatch(name: str, arguments: dict):
         return {"error": f"Unknown tool: {name}"}
 
 
-@app.list_tools()
-async def handle_list_tools() -> list[types.Tool]:
-    return [
-        types.Tool(
-            name=d["name"],
-            description=d["description"],
-            inputSchema=d["inputSchema"],
-        )
-        for d in get_tool_definitions()
-    ]
+_definitions = get_tool_definitions()
+_input_schemas = {item["name"]: item["inputSchema"] for item in _definitions}
+_validators = {name: validator_for(schema)(schema) for name, schema in _input_schemas.items()}
 
 
-@app.call_tool()
-async def handle_call_tool(name: str, arguments: dict) -> list[types.TextContent]:
+async def handle_list_tools(ctx, params):
+    return types.ListToolsResult(tools=[types.Tool.model_validate(item) for item in _definitions])
+
+
+async def _execute_call_tool(name: str, arguments: dict) -> dict:
     try:
         result = await asyncio.to_thread(_dispatch, name, arguments)
     except Exception:
         logger.exception("MCP tool failed: %s", name)
         result = {"error": "internal_error"}
+    return _safe_result(result)
 
-    result = _safe_result(result)
 
+async def handle_call_tool(name: str, arguments: dict) -> list[types.TextContent]:
+    result = await _execute_call_tool(name, arguments or {})
     return [
         types.TextContent(
             type="text",
             text=json.dumps(result, ensure_ascii=False, indent=2),
         )
     ]
+
+
+async def handle_v2_call_tool(ctx, params):
+    name = params.name
+    arguments = params.arguments or {}
+    validator = _validators.get(name)
+    if validator is not None:
+        error = next(validator.iter_errors(arguments), None)
+        if error is not None:
+            category = {"required": "missing required argument", "type": "incorrect argument type",
+                        "enum": "unsupported value"}.get(error.validator, "invalid arguments")
+            return types.CallToolResult(is_error=True, content=[
+                types.TextContent(type="text", text=f"Input validation error: {category}")
+            ])
+    result = await _execute_call_tool(name, arguments)
+    return types.CallToolResult(content=[
+        types.TextContent(type="text", text=json.dumps(result, ensure_ascii=False, indent=2))
+    ])
+
+
+if "on_list_tools" in inspect.signature(Server.__init__).parameters:
+    app = Server(
+        "flying-rag", on_list_tools=handle_list_tools, on_call_tool=handle_v2_call_tool,
+        get_tool_input_schema=_input_schemas.get,
+    )
+else:
+    app = Server("flying-rag")
+
+    @app.list_tools()
+    async def _legacy_list_tools() -> list[types.Tool]:
+        return [
+            types.Tool(name=d["name"], description=d["description"], inputSchema=d["inputSchema"])
+            for d in _definitions
+        ]
+
+    @app.call_tool()
+    async def _legacy_call_tool(name: str, arguments: dict) -> list[types.TextContent]:
+        return await handle_call_tool(name, arguments or {})
 
 
 async def run():

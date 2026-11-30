@@ -294,13 +294,6 @@ def warmup(cfg: dict) -> None:
                      f"dim={manifest.get('dimension')} chunker={manifest.get('chunker')}")
     except Exception as e:
         _log(f"[warmup] index manifest WARN: {e}")
-    try:
-        from storage.vector_store import ensure_fts_index
-        ensure_fts_index(ROOT / cfg["storage"]["lancedb_path"])
-        _log("[warmup] FTS index ready")
-    except Exception as e:
-        _log(f"[warmup] FTS WARN: {e}")
-
     _log("[warmup] done — MCP ready")
 
 
@@ -406,6 +399,15 @@ async def _run_mcp(cfg: dict):
 def main():
     import sys
     cfg = _cfg()
+
+    # Finish the read-only index check before accepting a request or starting a watcher.
+    from embedder.client import _DEFAULT_PROVIDER
+    from storage.fts_index import FTSIndexError, require_fts_index
+    try:
+        require_fts_index(ROOT / cfg["storage"]["lancedb_path"], _DEFAULT_PROVIDER.get_dimension())
+    except FTSIndexError as exc:
+        raise SystemExit(f"[startup] {exc}") from exc
+    _log("[startup] FTS_READY")
 
     if "--daemon" in sys.argv:
         import logging

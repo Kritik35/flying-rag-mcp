@@ -83,8 +83,7 @@ class LemonadeEmbeddingProvider(EmbeddingProvider):
                 )
                 self._contract_status = status
                 self._contract_detail = detail
-                if status == "ok":
-                    self._actual_model = detail
+                self._actual_model = detail if status == "ok" else ""
                 items = data["data"]
                 items_sorted = sorted(items, key=lambda x: x["index"])
                 vectors = [item["embedding"] for item in items_sorted]

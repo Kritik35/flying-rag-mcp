@@ -29,6 +29,25 @@ class CachedSearchTests(unittest.TestCase):
         self.cache.lookup_exact.return_value = None
         self.cache.lookup.return_value = CacheHit([{"text":"cached answer for opposite condition"}],1.,0.)
 
+    def test_old_payload_with_only_filename_match_is_marked_partial(self):
+        self.cache.lookup_exact.return_value = CacheHit(
+            [{"file_name": "AH-111.pdf", "text": "AH-1110"}], 1., 0.)
+        answer = tools.search_documents("AH-111", dataset="project", use_cache=True)
+        self.assertEqual(answer[0]["unconfirmed_identifiers"], ["AH-111"])
+
+    def test_partial_survives_new_write_and_warm_lookup(self):
+        from storage import vector_store
+        vector_store.search.return_value = [
+            {"text":"AH-1110", "doc_id":"fixture", "chunk_id":"x",
+             "file_name":"fixture.xlsx", "score":.99}]
+        first = tools.search_documents("AH-111", dataset="project", use_cache=True)
+        self.cache.store.assert_called_once()
+        saved = self.cache.store.call_args.args[2]
+        self.cache.lookup_exact.return_value = CacheHit(saved, 1., 0.)
+        warm = tools.search_documents("AH-111", dataset="project", use_cache=True)
+        self.assertEqual(first, warm)
+        self.assertEqual(warm[0]["unconfirmed_identifiers"], ["AH-111"])
+
     def test_vector_collision_does_not_answer_a_different_requirement(self):
         result = tools.search_documents("Когда не допускается подпор воздуха?", use_cache=True)
         self.assertFalse(any(r.get("text") == "cached answer for opposite condition" for r in result))

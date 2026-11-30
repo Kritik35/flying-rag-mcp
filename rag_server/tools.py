@@ -358,11 +358,7 @@ def search_documents(
     named_norm_guard = bool((_cfg().get("retrieval") or {}).get("named_norm_guard", False))
     cache = SemanticCache(db_path=str(meta_path), corpus_generation=corpus_generation)
     auto_rerank = auto_rerank_enabled()
-    contract_state = {
-        "expected_model": _DEFAULT_PROVIDER.get_model_name(),
-        "actual_model": _DEFAULT_PROVIDER.get_model_name(),
-        "status": "valid",
-    }
+    contract_state = {"expected_model": _DEFAULT_PROVIDER.get_model_name(), "status": "not_used"}
     cache_hit = False
 
     # ── Exact Norm Resolution (ENR) ──────────────────────────────────────────
@@ -417,6 +413,8 @@ def search_documents(
         )
         applied_dataset = route.dataset
         applied_folder = route.folder_filter
+        from rag_server import project_evidence
+        identifiers, wants_properties = project_evidence.project_request(query, applied_dataset)
 
         # A question carries meaning and the dense channel judges meaning
         # well; a room or system code carries none, and the embedder answers it
@@ -561,7 +559,7 @@ def search_documents(
             )
             quality_pool = apply_retrieval_quality(
                 effective_query, results, dataset=applied_dataset,
-                top_k=max(top_k * 4, top_k), max_per_doc=2,
+                top_k=max(top_k * 4, top_k), max_per_doc=2, evidence_ids=identifiers, evidence_slots=top_k,
                 target_source_path=target_source_paths,
                 target_clause=target_clause,
             )
@@ -609,6 +607,7 @@ def search_documents(
                 else:
                     unresolved.append(f"{target.raw_match} · {target.clause}")
             quality_pool[:0] = [item for _, item in verified_clauses]
+            evidence_pool = list(quality_pool) if identifiers else []
             decision = decide_rerank(
                 explicit_rerank=rerank, auto_enabled=auto_rerank,
                 plan=plan, quality_pool=quality_pool, top_k=top_k,
@@ -633,6 +632,7 @@ def search_documents(
                 quality_pool, max_docs=focus_max_docs, min_score=0.30, query=None
             )
             final = fill_to_top_k(focused or quality_pool, quality_pool, top_k)
+            final = project_evidence.select_evidence(identifiers, evidence_pool, final, top_k)
             if len(multi_res.resolutions) > 1:
                 # Reserve one slot per verified request in caller order, even when
                 # concentration or a reranker prefers one of the two documents.
@@ -670,12 +670,13 @@ def search_documents(
         cache_text = use_cache and not (debug or include_visual or rerank is True or unresolved_norms or any(r.target.clause for r in multi_res.resolutions))
         if cache_text:
             from storage.vector_store import ANN_NPROBES, ANN_REFINE_FACTOR
-            identity = [query, _cfg().get("retrieval") or {}, ANN_NPROBES, ANN_REFINE_FACTOR]
+            identity = ["returned-evidence-v2", query, _cfg().get("retrieval") or {}, ANN_NPROBES, ANN_REFINE_FACTOR]
             key_bytes = json.dumps(identity, sort_keys=True, ensure_ascii=False).encode("utf-8")
             scope_key += "|" + hashlib.sha256(key_bytes).hexdigest()
             hit = cache.lookup_exact(query, scope_key=scope_key)
             if hit:
-                return hit.results[:top_k]
+                cached = hit.results[:top_k]
+                return project_evidence.annotate(cached, project_evidence.notice(identifiers, cached, wants_properties))
 
         primary_embedding = None
         if effective_alpha == 0.0:
@@ -685,6 +686,8 @@ def search_documents(
             try:
                 # Embedding for cache key uses the original query (stable across retries).
                 primary_embedding = get_embeddings([query], is_query=True)[0]
+                if hasattr(_DEFAULT_PROVIDER, "contract_state"):
+                    contract_state = _DEFAULT_PROVIDER.contract_state()
             except EmbeddingContractError as ce:
                 return blocked_result(
                     ce.code, ce.detail,
@@ -716,7 +719,7 @@ def search_documents(
                 retry_verdict.confidence > verdict.confidence
                 or (retry_final and not final)
             )
-            if better:
+            if project_evidence.prefer_retry(identifiers, final, retry_final, better):
                 final, plan, rerank_decision = retry_final, retry_plan, retry_decision
                 retrieval_info, rerank_info = retry_retrieval_info, retry_rerank_info
                 verdict = retry_verdict
@@ -754,6 +757,12 @@ def search_documents(
                 final = [dict(final[0], **notice), *final[1:]]
             elif not debug:
                 final = [dict(notice, status="partial")]
+        detail = project_evidence.notice(identifiers, final, wants_properties)
+        if detail:
+            from rag_server.crag import CragVerdict
+            verdict = CragVerdict("uncertain", 0.0, detail["evidence_reason"], False)
+            final = project_evidence.annotate(final, detail)
+            retrieval_info.update(detail)
         if cache_text and final and not is_degraded and rerank_decision.reason != "forced":
             cache.store(query, None, final, scope_key=scope_key)
 
@@ -783,7 +792,7 @@ def search_documents(
             # A hybrid request served by the dense channel alone is degraded,
             # and the status has to say so — otherwise a broken FTS index and a
             # healthy contour produce identical traces.
-            "status": "partial" if unresolved or retrieval_info.get("unconfirmed_quantities") else ("degraded" if retrieval_info.get("degraded") else "ok"),
+            "status": "partial" if detail or unresolved or retrieval_info.get("unconfirmed_quantities") else ("degraded" if retrieval_info.get("degraded") else "ok"),
             "route": route.route,
             "reason": route.reason,
             "confidence": route.confidence,

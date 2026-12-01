@@ -6,6 +6,7 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).parent
@@ -214,9 +215,11 @@ class SequentialWatcherWorker:
 
     def run(self, stop_event: threading.Event) -> None:
         while True:
+            # Keep large documents on the same sequential worker. They are
+            # processed during the local 02:00 maintenance window or on shutdown.
             processed = self.run_once(
                 timeout=0.5,
-                drain_deferred=stop_event.is_set(),
+                drain_deferred=stop_event.is_set() or datetime.now().hour == 2,
             )
             if stop_event.is_set() and not processed and self._queue.size() == 0:
                 return
@@ -298,17 +301,41 @@ def warmup(cfg: dict) -> None:
 
 
 def _run_indexer(path: Path) -> None:
-    """Запускает indexer.py как subprocess для одного файла/папки."""
-    CREATE_NO_WINDOW = 0x08000000
-    process = subprocess.Popen(
-        [sys.executable, str(ROOT / "indexer.py"), str(path)],
-        stderr=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        creationflags=CREATE_NO_WINDOW,
-    )
-    return_code = process.wait()
-    if return_code:
-        raise subprocess.CalledProcessError(return_code, process.args)
+    """Запускает indexer.py для одного файла/папки под сторожем.
+
+    Раньше здесь был `process.wait()` без таймаута, вывод в DEVNULL и
+    унаследованный stdin MCP-канала. Индексатор на .xml завис больше чем на
+    сутки с нулём процессора, и последовательный рабочий поток стоял вместе с
+    ним. Сторож в watcher.indexer_run убивает дерево процесса, если оно не
+    тратит процессор дольше порога, и пишет вывод в data/watcher_indexer.log.
+    Зависание записывается в reindex_jobs, чтобы его было видно через
+    MCP-инструмент reindex_status, а не только в логе сервера.
+    """
+    from watcher.indexer_run import IndexerStalled, IndexerTimedOut, run_indexer
+
+    try:
+        run_indexer(path)
+    except (IndexerStalled, IndexerTimedOut) as exc:
+        _record_watcher_failure(path, exc)
+        raise
+
+
+def _record_watcher_failure(path: Path, exc: Exception) -> None:
+    try:
+        import uuid
+        from config_loader import load_config
+        from storage.metadata_db import create_reindex_job, update_reindex_job
+
+        cfg = load_config() or {}
+        from config_loader import data_dir, resolve
+        meta = resolve(cfg.get("storage", {}).get("metadata_db", "data/metadata.db"))
+        job_id = f"watcher-{uuid.uuid4().hex[:8]}"
+        create_reindex_job(meta, job_id, str(path), None, False, True,
+                           str(data_dir() / "watcher_indexer.log"))
+        update_reindex_job(meta, job_id, "failed",
+                           error=f"{type(exc).__name__}: {exc}")
+    except Exception as rec_exc:
+        _log(f"[worker] could not record failure for {path.name}: {rec_exc}")
 
 
 def start_watcher(cfg: dict) -> tuple | None:
@@ -316,7 +343,7 @@ def start_watcher(cfg: dict) -> tuple | None:
     try:
         from watcher.monitor import FolderWatcher
         folders = cfg.get("watched_folders", [])
-        if not folders:
+        if not any(Path(folder).is_dir() for folder in folders):
             _log("[watcher] нет watched_folders в config.yaml, пропускаем")
             return None
 
@@ -330,8 +357,12 @@ def start_watcher(cfg: dict) -> tuple | None:
                 from storage.metadata_db import delete_file
                 from storage.vector_store import delete_source
 
-                delete_file(ROOT / cfg_now["storage"]["metadata_db"], str(path))
-                delete_source(ROOT / cfg_now["storage"]["lancedb_path"], str(path))
+                from config_loader import resolve
+                from storage.write_lock import writer_lock
+                lance = resolve(cfg_now["storage"]["lancedb_path"])
+                with writer_lock(lance, owner=f"watcher delete {path.name}"):
+                    delete_source(lance, str(path))
+                    delete_file(resolve(cfg_now["storage"]["metadata_db"]), str(path))
                 _log(f"[worker] deleted {path.name}")
             except Exception as de:
                 _log(f"[worker] delete WARN {path.name}: {de}")
@@ -347,6 +378,43 @@ def start_watcher(cfg: dict) -> tuple | None:
     except Exception as e:
         _log(f"[watcher] WARN: {e}")
         return None
+
+
+WATCHER_RETRY_SECONDS = 60.0
+
+
+def start_single_watcher(cfg: dict, stop: threading.Event,
+                         retry_seconds: float = WATCHER_RETRY_SECONDS) -> tuple | None:
+    """Start the watcher only in the one process holding the store's watcher lock.
+
+    Every client session starts a server, and each server started a watcher:
+    on 2026-10-08 eleven watched the same folders and two indexers parsed one
+    file at once. The others wait here, trying again every `retry_seconds`,
+    and take over when the holder exits or dies (the OS frees its lock).
+    Returns (runtime, lock), or None once `stop` is set or the start failed.
+    """
+    import os
+
+    from config_loader import resolve
+    from storage.write_lock import holder, try_hold
+
+    store = resolve(cfg["storage"]["lancedb_path"])
+    waiting_logged = False
+    while not stop.is_set():
+        lock = try_hold(store, owner=f"watcher pid {os.getpid()}")
+        if lock is not None:
+            runtime = start_watcher(cfg)
+            if runtime is None:
+                lock.release()
+                return None
+            return runtime, lock
+        if not waiting_logged:
+            who = holder(store, kind="watcher")
+            _log(f"[watcher] already running in pid {who.get('pid', '?')}; "
+                 f"this server will take over if it stops")
+            waiting_logged = True
+        stop.wait(retry_seconds)
+    return None
 
 
 def _shutdown_watcher_runtime(runtime: tuple | None) -> None:
@@ -375,6 +443,8 @@ def _run_daemon_loop(runtime: tuple, sleep=None) -> None:
 
 async def _run_mcp(cfg: dict):
     from rag_server.server import run
+
+    watcher_stop = threading.Event()
     
     async def run_background_tasks():
         _log("[mcp] running background warmup & watcher startup...")
@@ -383,7 +453,7 @@ async def _run_mcp(cfg: dict):
         except Exception as e:
             _log(f"[mcp] warmup error in background: {e}")
         try:
-            return await asyncio.to_thread(start_watcher, cfg)
+            return await asyncio.to_thread(start_single_watcher, cfg, watcher_stop)
         except Exception as e:
             _log(f"[mcp] watcher startup error in background: {e}")
             return None
@@ -392,8 +462,14 @@ async def _run_mcp(cfg: dict):
     try:
         await run()
     finally:
-        runtime = await background_task
-        await asyncio.to_thread(_shutdown_watcher_runtime, runtime)
+        watcher_stop.set()
+        claimed = await background_task
+        if claimed is not None:
+            runtime, lock = claimed
+            try:
+                await asyncio.to_thread(_shutdown_watcher_runtime, runtime)
+            finally:
+                lock.release()
 
 
 def main():
@@ -448,13 +524,17 @@ def main():
         print("Flying RAG MCP Daemon started")
         init_storage(cfg)
         warmup(cfg)
-        watcher_data = start_watcher(cfg)
-        if watcher_data is None:
+        claimed = start_single_watcher(cfg, threading.Event())
+        if claimed is None:
             print("Error: Watcher failed to start in daemon mode")
             sys.exit(1)
 
         print("Daemon running. Press Ctrl+C to stop.")
-        _run_daemon_loop(watcher_data)
+        watcher_data, lock = claimed
+        try:
+            _run_daemon_loop(watcher_data)
+        finally:
+            lock.release()
     else:
         _log("Flying RAG MCP v0.1")
         init_storage(cfg)

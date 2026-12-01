@@ -11,6 +11,7 @@ Transport design (explicit contract):
   + line byte cap + TTL-pruned cancellation tracking + non-blocked cancel path.
 """
 
+import argparse
 from concurrent.futures import ThreadPoolExecutor
 import http.client
 import json
@@ -333,8 +334,13 @@ class BoundedLoopbackBridge:
 
 
 def main() -> None:
-    url = os.environ.get("FLYING_RAG_MCP_URL") or os.environ.get("M5_URL", "http://127.0.0.1:18091/mcp")
-    token = _load_token()
+    parser = argparse.ArgumentParser(description="Bridge MCP stdio to persistent loopback HTTP")
+    parser.add_argument("--url")
+    parser.add_argument("--token-file", type=Path)
+    args = parser.parse_args()
+    url = args.url or os.environ.get("FLYING_RAG_MCP_URL") or os.environ.get("M5_URL", "http://127.0.0.1:18091/mcp")
+    token = (json.loads(args.token_file.read_text(encoding="utf-8-sig"))["token"]
+             if args.token_file else _load_token())
     bridge = BoundedLoopbackBridge(
         url,
         token=token,

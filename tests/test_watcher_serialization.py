@@ -253,7 +253,7 @@ class WatcherSerializationTests(unittest.TestCase):
         async def server_run():
             await asyncio.sleep(0)
 
-        with patch.object(main, "warmup"), patch.object(main, "start_watcher", return_value=runtime), \
+        with patch.object(main, "warmup"), patch.object(main, "start_single_watcher", return_value=(runtime, Mock())), \
              patch.object(main, "_shutdown_watcher_runtime") as shutdown, \
              patch.dict(sys.modules, {"rag_server.server": SimpleNamespace(run=server_run)}):
             asyncio.run(main._run_mcp({}))
@@ -276,24 +276,11 @@ class WatcherSerializationTests(unittest.TestCase):
 
         self.assertTrue(any("queue full" in call.args[0] for call in log.call_args_list))
 
-    @patch("subprocess.Popen")
-    def test_indexer_subprocess_is_waited_for(self, popen):
-        process = Mock()
-        process.wait.return_value = 0
-        popen.return_value = process
-
-        main._run_indexer(Path("document.txt"))
-
-        process.wait.assert_called_once_with()
-
-    @patch("subprocess.Popen")
-    def test_nonzero_indexer_exit_raises_controlled_failure(self, popen):
-        process = Mock()
-        process.wait.return_value = 7
-        popen.return_value = process
-
-        with self.assertRaises(subprocess.CalledProcessError):
-            main._run_indexer(Path("document.txt"))
+    def test_indexer_failure_propagates_to_the_worker(self):
+        with patch("watcher.indexer_run.run_indexer",
+                   side_effect=subprocess.CalledProcessError(7, ["indexer.py"])):
+            with self.assertRaises(subprocess.CalledProcessError):
+                main._run_indexer(Path("document.txt"))
 
 
 if __name__ == "__main__":

@@ -92,6 +92,7 @@ def serve_persistent(
     trace_file: Path | None = None,
     log_file: Path | None = None,
     readonly_lancedb: bool = False,
+    watch_folders: bool = False,
 ) -> None:
     if host not in ("127.0.0.1", "::1", "localhost"):
         raise ValueError(f"Refusing non-loopback bind host: {host}")
@@ -133,8 +134,8 @@ def serve_persistent(
     import main as lifecycle
     import rag_server.server as rag_srv
 
-    lance_dir = lifecycle.ROOT / cfg["storage"]["lancedb_path"]
-    require_fts_index(lance_dir, _DEFAULT_PROVIDER.get_dimension())
+    lance_dir = config_loader.resolve(cfg["storage"]["lancedb_path"])
+    require_fts_index(lance_dir, _DEFAULT_PROVIDER.get_dimension(), allow_unindexed=watch_folders)
     if not readonly_lancedb:
         lifecycle.init_storage(cfg)
     lifecycle.warmup(cfg)
@@ -290,6 +291,8 @@ def serve_persistent(
         "lancedb": version("lancedb"),
     }
 
+    watcher_runtime = None
+
     def _health_state():
         return {
             "status": "stopping" if admission.shutting_down else "ok",
@@ -301,6 +304,7 @@ def serve_persistent(
             "pid": os.getpid(),
             "token_source": tok_source,
             "mutations_allowed": allow_mutations,
+            "watcher_active": watcher_runtime is not None and watcher_runtime[3].is_alive(),
             "shutting_down": admission.shutting_down,
             "active_workers": admission.active_workers,
             "admitted": admission.admitted,
@@ -322,6 +326,7 @@ def serve_persistent(
     drain_result_holder: dict = {}
 
     async def _serve():
+        nonlocal watcher_runtime
         config = uvicorn.Config(
             protected_asgi,
             host=host,
@@ -343,7 +348,17 @@ def serve_persistent(
             server.should_exit = True
 
         watcher_task = asyncio.create_task(_watch_stop())
+        folder_lock = None
         try:
+            if watch_folders:
+                from storage.write_lock import try_hold
+
+                folder_lock = try_hold(lance_dir, owner=f"P2 watcher pid {os.getpid()}")
+                if folder_lock is None:
+                    raise RuntimeError("The corpus already has a watcher")
+                watcher_runtime = lifecycle.start_watcher(cfg)
+                if watcher_runtime is None:
+                    raise RuntimeError("Could not start the configured folder watcher")
             tracer.emit("server_ready", port=port, mode=sdk_mode)
             await server.serve()
             drain_res = await admission.drain(timeout=drain_timeout)
@@ -351,6 +366,12 @@ def serve_persistent(
             tracer.emit("server_stopped", **drain_res)
         finally:
             watcher_task.cancel()
+            try:
+                await asyncio.to_thread(lifecycle._shutdown_watcher_runtime, watcher_runtime)
+            finally:
+                watcher_runtime = None
+                if folder_lock is not None:
+                    folder_lock.release()
 
     try:
         asyncio.run(_serve())
@@ -388,6 +409,7 @@ def main() -> None:
     ap.add_argument("--config", default="")
     ap.add_argument("--extra-pythonpath", default="")
     ap.add_argument("--readonly-lancedb", action="store_true", default=False)
+    ap.add_argument("--watch-folders", action="store_true")
     args = ap.parse_args()
 
     serve_persistent(
@@ -406,6 +428,7 @@ def main() -> None:
         trace_file=Path(args.trace_file) if args.trace_file else None,
         log_file=Path(args.log_file) if args.log_file else None,
         readonly_lancedb=args.readonly_lancedb,
+        watch_folders=args.watch_folders,
     )
 
 

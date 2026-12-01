@@ -36,7 +36,7 @@ def _open_table(path, dim):
         raise FTSIndexError("FTS_METADATA_ERROR", str(exc)) from exc
 
 
-def _check(table):
+def _check(table, *, allow_unindexed: bool = False):
     try:
         candidates = [i for i in table.list_indices()
                       if i.name == NAME or (i.index_type == "FTS" and COLUMN in i.columns)]
@@ -56,7 +56,7 @@ def _check(table):
         indexed, tail = index.num_indexed_rows, index.num_unindexed_rows
         if indexed is None or tail is None or min(indexed, tail) < 0 or indexed + tail != table.count_rows():
             raise FTSIndexError("FTS_METADATA_ERROR", "inconsistent row coverage")
-        if tail:
+        if tail and not allow_unindexed:
             raise FTSIndexError("FTS_STALE", f"{tail} rows outside the FTS index")
     except FTSIndexError:
         raise
@@ -70,9 +70,13 @@ def _check(table):
         raise FTSIndexError("FTS_READ_ERROR", str(exc)) from exc
 
 
-def require_fts_index(path: Path, dim: int) -> None:
-    """Admission gate. Never creates a table, index, or lock file."""
-    _check(_open_table(path, dim))
+def require_fts_index(path: Path, dim: int, *, allow_unindexed: bool = False) -> None:
+    """Validate the FTS contract. Lance scans newly appended rows outside the index."""
+    table = _open_table(path, dim)
+    if allow_unindexed:
+        _check(table, allow_unindexed=True)
+    else:
+        _check(table)
 
 
 def maintain_fts_index(path: Path, dim: int, *, mode: str = "create") -> None:

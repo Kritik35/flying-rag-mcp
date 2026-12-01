@@ -2,6 +2,7 @@ from __future__ import annotations
 import sys
 import re
 from contextlib import closing
+from datetime import timedelta
 import sqlite3
 import threading
 import yaml
@@ -143,6 +144,103 @@ def ensure_fts_index(db_path: Path, dim: int | None = None, *, mode: str = "crea
     return True
 
 
+OPTIMIZE_UNINDEXED_ROWS = 20_000
+OPTIMIZE_EVERY_HOURS = 24.0
+
+
+def _optimize_stamp(db_path: Path) -> Path:
+    db_path = Path(db_path)
+    return db_path.with_name(db_path.name + ".optimized.json")
+
+
+def mark_optimized(db_path: Path, when: float | None = None) -> None:
+    """Record that the store was optimized (refresh_indices, db_maintenance)."""
+    import json
+    import time
+
+    _optimize_stamp(db_path).write_text(
+        json.dumps({"at": time.time() if when is None else when}), encoding="utf-8")
+
+
+def _last_optimized(db_path: Path) -> float | None:
+    import json
+
+    try:
+        return float(json.loads(_optimize_stamp(db_path).read_text(encoding="utf-8"))["at"])
+    except Exception:
+        return None
+
+
+def _unindexed_rows(table) -> int:
+    worst = 0
+    for index in table.list_indices():
+        try:
+            worst = max(worst, int(table.index_stats(index.name).num_unindexed_rows or 0))
+        except Exception:
+            continue
+    return worst
+
+
+def _upkeep_settings() -> tuple[int, float]:
+    try:
+        indexing = (load_config() or {}).get("indexing") or {}
+        return (int(indexing.get("optimize_unindexed_rows", OPTIMIZE_UNINDEXED_ROWS)),
+                float(indexing.get("optimize_every_hours", OPTIMIZE_EVERY_HOURS)))
+    except Exception:
+        return OPTIMIZE_UNINDEXED_ROWS, OPTIMIZE_EVERY_HOURS
+
+
+def refresh_indices(db_path: Path, dim: int | None = None,
+                    keep: timedelta = timedelta(days=1),
+                    force: bool = False, unindexed_limit: int | None = None,
+                    every_hours: float | None = None, now=None) -> dict:
+    """After a write: when it is due, fold new rows into the indices, prune old
+    versions and the index directories nothing refers to. Call under the
+    writer lock.
+
+    optimize() also compacts, and compaction rewrote the 0.81 GB tail fragment
+    on every watcher run, one file at a time: 14 GB on disk for 4.5 GB of live
+    data on 2026-10-19. So it runs when enough rows wait outside the indices
+    (`indexing.optimize_unindexed_rows`), when a day has passed with anything
+    new (`indexing.optimize_every_hours`), on the first run, or when forced.
+    Rows outside the indices are still searched, by a scan, so a few of them
+    cost nothing. Servers open the table afresh on each query, so a day of
+    versions is plenty for anyone still reading an older one.
+    """
+    import time
+
+    if dim is None:
+        dim = _DEFAULT_PROVIDER.get_dimension()
+    _, table = _get_table(db_path, dim)
+    if not any(index.name == 'text_idx' for index in table.list_indices()):
+        ensure_fts_index(db_path, dim=dim)
+        _, table = _get_table(db_path, dim)  # the handle above predates the index
+    limit, hours = _upkeep_settings()
+    limit = limit if unindexed_limit is None else unindexed_limit
+    hours = hours if every_hours is None else every_hours
+    clock = now or time.time
+
+    unindexed = _unindexed_rows(table)
+    last = _last_optimized(db_path)
+    if force:
+        reason = "forced"
+    elif last is None:
+        reason = "no record of an earlier run"
+    elif unindexed >= limit:
+        reason = f"{unindexed} rows outside the indices"
+    elif unindexed > 0 and clock() - last >= hours * 3600:
+        reason = f"{(clock() - last) / 3600:.0f} h since the last run"
+    else:
+        print(f"[vector_store] optimize not due: {unindexed} rows outside the indices",
+              file=sys.stderr)
+        return {"optimized": False, "unindexed": unindexed}
+
+    table.optimize(cleanup_older_than=keep, delete_unverified=False)
+    mark_optimized(db_path, when=clock())
+    print(f"[vector_store] optimized ({reason})", file=sys.stderr)
+    return {"optimized": True, "reason": reason, "unindexed": unindexed}
+
+
 def upsert_chunks(db_path: Path, chunks: list, embeddings: list, dim: int | None = None) -> int:
     if not chunks:
         return 0
@@ -160,6 +258,12 @@ def upsert_chunks(db_path: Path, chunks: list, embeddings: list, dim: int | None
         except Exception:
             pass
             
+    records = _vector_records(chunks, embeddings)
+    if records:
+        table.add(records)
+    return len(records)
+
+def _vector_records(chunks: list, embeddings: list) -> list[dict]:
     emb_map = {e.chunk_id: e.embedding for e in embeddings}
     records = []
     for chunk in chunks:
@@ -180,9 +284,42 @@ def upsert_chunks(db_path: Path, chunks: list, embeddings: list, dim: int | None
             "namespace":   chunk.metadata.get("namespace", ""),
             "parent_id":   chunk.metadata.get("parent_id", chunk.chunk_id),
         })
-    if records:
-        table.add(records)
+    return records
+
+
+def replace_document(db_path: Path, doc_id: str, chunks: list, embeddings: list,
+                     dim: int | None = None) -> int:
+    """Swap a document's rows for new ones in a single commit.
+
+    `upsert_chunks` deleted the document and then added it back: two commits,
+    and a crash or a killed process between them left the document missing
+    from search with nothing to say so. A merge-insert keyed on
+    (doc_id, chunk_id) that also deletes the document's rows absent from the
+    new set is one commit — readers see the old version or the new one.
+
+    Chunk ids must be unique within the document: an ambiguous key is refused
+    by LanceDB, and that refusal is preferable to a silent duplicate.
+    """
+    if dim is None:
+        dim = len(embeddings[0].embedding) if embeddings else _DEFAULT_PROVIDER.get_dimension()
+    _, table = _get_table(db_path, dim)
+    records = _vector_records(chunks, embeddings)
+    ids = [r["chunk_id"] for r in records]
+    if len(ids) != len(set(ids)):
+        raise ValueError(f"duplicate chunk ids in document {doc_id}")
+    if any(r["doc_id"] != doc_id for r in records):
+        raise ValueError(f"rows of another document passed for {doc_id}")
+    safe = doc_id.replace("'", "''")
+    if not records:
+        table.delete(f"doc_id = '{safe}'")
+        return 0
+    (table.merge_insert(["doc_id", "chunk_id"])
+        .when_matched_update_all()
+        .when_not_matched_insert_all()
+        .when_not_matched_by_source_delete(f"doc_id = '{safe}'")
+        .execute(records))
     return len(records)
+
 
 # ── ANN index tuning ──────────────────────────────────────────────────────────
 # IVF_PQ index on documents_1024 (num_partitions=1024, num_sub_vectors=64).

@@ -128,3 +128,6 @@ run_index.py
 search_curtains.py
 # Вокабуляр с названиями объектов оператора: данные заказчика.
 config/retrieval_terms.local.yaml
+
+# Local ASUS service configuration, runtimes and receipts
+local/

@@ -87,7 +87,7 @@ class IndexLifecycleTests(unittest.TestCase):
                "lemonade": {"base_url": "http://127.0.0.1:1"}}
         with (
             patch.object(main, "_cfg", return_value=cfg),
-            patch.object(main, "start_watcher"),
+            patch.object(main, "start_single_watcher", return_value=None),
             patch.object(main, "_shutdown_watcher_runtime"),
             patch("embedder.client.check_connection", return_value=False),
             patch("embedder.client._DEFAULT_PROVIDER.get_dimension", return_value=16),
@@ -156,6 +156,18 @@ class IndexLifecycleTests(unittest.TestCase):
             self.assertEqual(search.call_count, 1)
             self.assertEqual(search.call_args.kwargs["query_type"], "fts")
         self.assertEqual(before, self.snapshot())
+
+    def test_watcher_admission_searches_unindexed_tail_without_rebuilding(self):
+        ensure_fts_index(self.path, 16)
+        t = self.table()
+        row = t.search().limit(1).to_list()[0]
+        row.update(text="zygomorphic singularity", chunk_id="fresh")
+        t.add([row])
+        before = self.snapshot()
+        fts_index.require_fts_index(self.path, 16, allow_unindexed=True)
+        hits = self.table().search("zygomorphic", query_type="fts").limit(1).to_list()
+        self.assertEqual(hits[0]["chunk_id"], "fresh")
+        self.assertEqual(self.snapshot(), before)
 
     def test_stale_refresh_only_touches_fts(self):
         ensure_fts_index(self.path, 16)

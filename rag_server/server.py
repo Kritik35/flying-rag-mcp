@@ -4,7 +4,7 @@ import json
 import logging
 import re
 import sys
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
@@ -21,13 +21,29 @@ from rag_server.tools import (
 
 app = Server("flying-rag")
 logger = logging.getLogger(__name__)
+# A POSIX path starts a token and its first component touches the slash.
+# Slashes inside a designation (or between operands) are document content.
 _ABS_PATH_RE = re.compile(
-    r"(?:(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\"'\r\n,}\]]*?\.[A-Za-z0-9]{1,12}"
-    r"|(?<![:/])/(?:[^/\"'\r\n,}\]]+/)+[^/\"'\r\n,}\]]*?\.[A-Za-z0-9]{1,12})"
+    r"""(?:(?<!\w)[A-Za-z]:[\\/]|(?<!\\)\\\\(?=[^\\\s])|(?<![\w./\\-])/(?![/\s]))"""
+    r"""(?:[^\\/"'\r\n,{}\[\]]+(?<!\s)[\\/](?!\s))*"""
+    r"""[^\\/"'\r\n,{}\[\]]*?\.[A-Za-z0-9]{1,12}(?:\.[A-Za-z0-9_-]+)*"""
 )
+# Directory-only references have no extension to mark their end. Limit
+# POSIX detection to service/home roots and stop at enclosing punctuation.
+_DIRECTORY_RE = re.compile(
+    r"""(?:(?<!\w)[A-Za-z]:[\\/]|(?<!\\)\\\\|(?<![\w./\\-])/(?:home|Users|root|tmp|var|etc|opt|srv|run|mnt|private)/)"""
+    r"""[^\r\n,;(){}\[\]"']+"""
+)
+_URL_USERINFO_RE = re.compile(r"(https?://)[^/\s@?#]+@", re.IGNORECASE)
 _URL_RE = re.compile(r"https?://[^\s\"']+", re.IGNORECASE)
 _LOCAL_PATH_PREFIX_RE = re.compile(
-    r"(?:(?<![A-Za-z0-9])[A-Za-z]:[\\/]|\\\\|(?:^|\s)/(?!/))"
+    r"(?:(?<!\w)[A-Za-z]:[\\/]|\\\\|(?:^|\s)/(?![/\s]))"
+)
+_SECRET_KEYS = {"authorization", "password", "api_key", "access_token", "refresh_token",
+                "token", "admin_token", "read_token", "client_secret", "secret"}
+_CREDENTIAL_RE = re.compile(
+    r"""(\bBearer[ \t]+|\b(?:api[_-]?key|password|(?:access_|refresh_|admin_|read_)?token|client_secret)[ \t]*[=:][ \t]*)"""
+    r"""(?:"[^"\r\n]+"|'[^'\r\n]+'|[^\s,;'"&<>()]+)""", re.IGNORECASE,
 )
 _DIAGNOSTIC_KEYS = {"message", "error", "detail", "debug"}
 
@@ -42,12 +58,18 @@ def _safe_result(value, key: str | None = None, diagnostic: bool = False):
     if isinstance(value, list):
         return [_safe_result(item, key=key, diagnostic=diagnostic) for item in value]
     if isinstance(value, str):
-        if key and key.endswith("path"):
-            return Path(value).name if diagnostic else value
+        value = _CREDENTIAL_RE.sub(r"\1[redacted-secret]", value)
+        value = _URL_USERINFO_RE.sub(r"\1[redacted-secret]@", value)
+        if key in {"path", "source_path"}:
+            return PureWindowsPath(value).name if diagnostic else value
+        if key == "designations" and (PureWindowsPath(value).is_absolute() or value.startswith("/")):
+            return PureWindowsPath(value).name
+        if isinstance(key, str) and key.endswith("_path") and value:
+            return "[redacted-path]"
         if diagnostic and key in _DIAGNOSTIC_KEYS and _contains_local_path(value):
             return "internal_error"
         value = _ABS_PATH_RE.sub("[redacted-path]", value)
-        return value
+        return _DIRECTORY_RE.sub("[redacted-path]", value)
     if not isinstance(value, dict):
         return value
     local_diagnostic = diagnostic or bool(value.get("error")) or value.get("status") in {
@@ -55,7 +77,18 @@ def _safe_result(value, key: str | None = None, diagnostic: bool = False):
     }
     safe = {}
     for key, item in value.items():
-        if key in {"error", "exception", "traceback"}:
+        if key in {"log_path", "err_path"} and isinstance(item, str):
+            # Reindex job receipts expose log files to their caller. Diagnostic
+            # payloads may only expose the basename, even inside a job.
+            if local_diagnostic:
+                safe[key] = _safe_result(item, key="path", diagnostic=True)
+            elif value.get("job_id") and value.get("pid"):
+                safe[key] = _safe_result(item, key="path")
+            else:
+                safe[key] = "[redacted-path]" if item else item
+        elif isinstance(key, str) and key.casefold().replace("-", "_") in _SECRET_KEYS and item:
+            safe[key] = "[redacted-secret]"
+        elif key in {"error", "exception", "traceback"}:
             # Only an actual diagnostic gets replaced. Rewriting an empty value
             # invents a failure: the retrieval trace carries `error: ""` on a
             # healthy search, and every one of them reached the client as

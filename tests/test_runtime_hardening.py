@@ -88,7 +88,7 @@ class RuntimeHardeningTests(unittest.TestCase):
         from rag_server.server import _safe_result
         secret = str(Path.cwd() / "private" / "document.pdf")
         result = _safe_result({
-            "status": "success", "source_path": secret,
+            "status": "success", "job_id": "job", "pid": 123, "source_path": secret,
             "path": secret, "log_path": secret,
         })
         self.assertEqual(result["source_path"], secret)

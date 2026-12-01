@@ -144,6 +144,23 @@ def _has_any(text: str, tokens: Iterable[str]) -> bool:
     return any(token in text for token in tokens)
 
 
+# A request for relief from a requirement has opposite polarity to the
+# general design requirement. Broad domain expansions discard that operator.
+_EXEMPTION_QUERY = re.compile(
+    r"\b(?:(?:можно|допускается)\s+не\s+(?:делать|предусматривать|устанавливать|"
+    r"оборудовать|выполнять|проводить)|не\s+требу(?:ется|ются)|"
+    r"исключени[яе]\s+из\s+требован\w*|требован\w*\s+не\s+распространя\w*)\b",
+    re.IGNORECASE,
+)
+
+
+def exemption_request(query: str) -> re.Match | None:
+    match = _EXEMPTION_QUERY.search(query)
+    if match and not re.search(r"\bне\s*$", query[:match.start()], re.IGNORECASE):
+        return match
+    return None
+
+
 def _dedupe_keep_order(items: Iterable[str], limit: int = 6) -> list[str]:
     seen: set[str] = set()
     result: list[str] = []
@@ -206,6 +223,19 @@ def plan_query(
             queries=[query],
             broad=broad,
         )
+
+    if dataset == "normative" or (route or "").startswith("normative_"):
+        exception = exemption_request(query)
+        if exception:
+            subject = (query[:exception.start()] + " " + query[exception.end():]).strip(" ?.")
+            return QueryPlan(
+                route="normative_exemption",
+                reason="preserve the subject and exemption in each subquery",
+                queries=_dedupe_keep_order([
+                    query, f"{subject} — требования не распространяются, допускается не предусматривать",
+                ]),
+                broad=broad,
+            )
 
     if _has_any(lowered, FIRE_SMOKE_TOKENS):
         expansions = [

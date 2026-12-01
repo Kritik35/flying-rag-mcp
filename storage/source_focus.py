@@ -74,17 +74,22 @@ def concentrate_sources(
         results = rank_chunks_for_query(query, results)
 
     # Фильтруем по min_score
-    filtered = [r for r in results if r.get("score", 1.0) >= min_score]
+    def evidence_priority(row):
+        quality = row.get("quality") or {}
+        return (quality.get("clause_match_priority", 0), quality.get("target_norm_priority", 0),
+                quality.get("constraint_priority", 0))
+
+    filtered = [r for r in results if any(evidence_priority(r)) or r.get("score", 1.0) >= min_score]
     if not filtered:
         filtered = list(results)
 
     # Находим лучшие скоры по каждому документу
-    doc_best: dict[str, float] = {}
+    doc_best: dict[str, tuple] = {}
     for r in filtered:
         key = r.get("doc_id") or r.get("file_name") or ""
-        score = r.get("score", 0.0)
+        score = (*evidence_priority(r), r.get("score", 0.0))
         if key not in doc_best or doc_best[key] < score:
             doc_best[key] = score
 
-    top_docs = set(sorted(doc_best, key=lambda k: -doc_best[k])[:max_docs])
+    top_docs = set(sorted(doc_best, key=doc_best.get, reverse=True)[:max_docs])
     return [r for r in filtered if (r.get("doc_id") or r.get("file_name") or "") in top_docs]

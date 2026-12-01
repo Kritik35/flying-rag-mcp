@@ -40,6 +40,11 @@ def _canonical_marker(raw: str) -> str:
     return MARKERS.get(key, MARKERS.get(key.replace(" ", ""), raw.upper()))
 
 
+def without_norm_designations(query: str) -> str:
+    """Remove literal citations while leaving adjacent project codes intact."""
+    return _FEDERAL_LAW_RE.sub(" ", _DESIGNATION_RE.sub(" ", query))
+
+
 def extract_norm_designations(query: str) -> list[str]:
     """Designations named in the query, in order, without duplicates.
 

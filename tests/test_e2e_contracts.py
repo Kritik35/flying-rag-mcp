@@ -354,21 +354,18 @@ class E2EContractTests(unittest.TestCase):
         from storage import vector_store
 
         missing = Path(self.tmp.name) / "absent.db"
-        with patch.object(vector_store, "_get_sqlite_path", return_value=missing):
-            from rag_server import tools
-
-            with patch.object(
-                tools, "_db_paths", return_value=(self.lance_path, missing)
-            ), patch.object(
-                tools, "_cfg", return_value={"retrieval": {"auto_rerank": False}}
-            ):
-                out = tools.search_documents(
-                    "вентиляция", top_k=2, use_cache=False, debug=True
-                )
+        # Keep admission/registry on the valid metadata fixture, then inject
+        # the missing parent store at the retrieval boundary being tested.
+        search = vector_store.search
+        def search_without_parents(*args, **kwargs):
+            kwargs["meta_path"] = missing
+            return search(*args, **kwargs)
+        with patch.object(vector_store, "search", side_effect=search_without_parents):
+            out = self._search("вентиляция", top_k=2, debug=True)
 
         hydration = out["debug"]["retrieval"]["parent_hydration"]
         self.assertEqual(hydration["hydrated"], 0)
-        self.assertIn("not found", hydration["error"])
+        self.assertEqual(hydration["error"], "metadata_db_missing")
 
     # ── rerank contract on a live endpoint ───────────────────────────────
 

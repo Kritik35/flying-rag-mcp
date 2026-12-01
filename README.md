@@ -227,7 +227,7 @@ MIT, см. [LICENSE](LICENSE).
 
 ## ASUS deployment
 
-The accepted read-only P2 search service uses the source tagged `asus-008c-formula-20261201`. The project root contains its Git objects, the live `data/metadata.db` and `data/lancedb`, and the native stdio writer. Keep the native writer at its qualified commit `6224dedcaaa16e5c0027cd9f1ead8f04fba84cba` for the store-wide watcher and write locks. Both protocols use the same databases.
+The accepted read-only P2 search service uses the source tagged `asus-008c-formula-20261201`. The project root contains its Git objects, the live `data/metadata.db` and `data/lancedb`, and the native stdio writer. The native writer uses `28c8bc730185ebce2f02db2678848d33ddf3f0e8` on `asus/native-formula-transport`. It retains the store-wide watcher and write locks from `6224dedcaaa16e5c0027cd9f1ead8f04fba84cba` and uses the same accepted response sanitizer as P2. All 60 retained response payloads matched the P2 release in a native stdio replay. Both protocols use the same databases.
 
 The machine-local `local/runtime/python` provides CPython 3.12.16 and SQLite 3.54.1. The native `.venv` keeps MCP 1.27.2 and LanceDB 0.33.0. The independent `local/runtime/p2` environment keeps MCP 2.3.0 and LanceDB 0.39.0. The release files served by P2 live in `local/p2-source`. The controller checks them against the tag's underlying Git commit before startup. The primary Codex uses the stdio bridge to the read-only loopback endpoint. Direct stdio clients retain their native tools.
 

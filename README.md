@@ -224,3 +224,21 @@ docs/               публичные handoff и roadmap документы
 ## Лицензия
 
 MIT, см. [LICENSE](LICENSE).
+
+## ASUS deployment
+
+The accepted read-only P2 search service uses the source tagged `asus-008c-formula-20261201`. The project root contains its Git objects, the live `data/metadata.db` and `data/lancedb`, and the native stdio writer. Keep the native writer at its qualified commit `6224dedcaaa16e5c0027cd9f1ead8f04fba84cba` for the store-wide watcher and write locks. Both protocols use the same databases.
+
+The machine-local `local/runtime/python` provides CPython 3.12.16 and SQLite 3.54.1. The native `.venv` keeps MCP 1.27.2 and LanceDB 0.33.0. The independent `local/runtime/p2` environment keeps MCP 2.3.0 and LanceDB 0.39.0. The release files served by P2 live in `local/p2-source`. The controller checks them against the tag's underlying Git commit before startup. The primary Codex uses the stdio bridge to the read-only loopback endpoint. Direct stdio clients retain their native tools.
+
+Install the controller from [deploy/asus/p2.py](deploy/asus/p2.py) as `local/operations/p2.py`. The following commands run from the project root.
+
+```powershell
+.\local\runtime\p2\Scripts\python.exe -I -B .\local\operations\p2.py verify
+.\local\runtime\p2\Scripts\python.exe -I -B .\local\operations\p2.py start
+.\local\runtime\p2\Scripts\python.exe -I -B .\local\operations\p2.py status
+.\local\runtime\p2\Scripts\python.exe -I -B .\local\operations\p2.py restart
+.\local\runtime\p2\Scripts\python.exe -I -B .\local\operations\p2.py stop
+```
+
+Restore the protected configuration, database pair and pinned runtime from the operator's external recovery chain. Reconnect native clients through their normal MCP lifecycle and confirm the same watcher lock before resuming indexing. The machine-specific client settings, database contents, bearer credentials and recovery material stay outside Git.

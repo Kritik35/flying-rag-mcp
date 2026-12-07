@@ -109,6 +109,20 @@ class NightGpuTests(unittest.TestCase):
         self.assertIsNone(emb.ensure())
         self.assertTrue(started[0].terminated)
 
+    def test_a_shared_server_outlives_the_window_while_a_worker_uses_it(self):
+        emb, started = self._embedder([CPU_EMBEDDER])
+        with patch.object(night_gpu, "_get_json", return_value={"status": "ok"}),              patch.object(night_gpu, "_post_embeddings", return_value=[[1.0, 0.0]] * 3):
+            env_a = emb.acquire()
+            env_b = emb.acquire()
+        self.assertEqual(env_a[night_gpu.ENV_URL], env_b[night_gpu.ENV_URL])
+        self.assertEqual(len(started), 1)          # one server for both workers
+        emb.release()
+        emb.release_if_idle()                       # the other is still embedding
+        self.assertFalse(started[0].terminated)
+        emb.release()
+        emb.release_if_idle()
+        self.assertTrue(started[0].terminated)
+
     def test_disabled_in_config(self):
         emb = night_gpu.NightGpuEmbedder({"embedder": {"night_gpu": {"enabled": False}}})
         self.assertIsNone(emb.ensure())

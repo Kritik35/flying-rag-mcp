@@ -9,6 +9,11 @@ Qwen3-Embedding-0.6B-Q8_0.gguf, 128 реальных фрагментов, па�
     Vulkan, --parallel 4..8                     6,2-6,3
     Vulkan, GGML_VK_DISABLE_COOPMAT=1           4,2
 
+Без нагрузки: Vulkan 11,7 текста/с, выделенный CPU-сервер 1,0; оба канала
+одновременно — 5,3 в сумме (общий кристалл и бюджет мощности), так что
+второй эмбеддер рядом с GPU только мешает. Сквозная индексация 8 PDF ПД:
+пакет 8 — 6,8 фрагмента/с, пакет 64 — 7,35.
+
 Векторы Vulkan совпали с сохранёнными CPU-векторами: косинус не ниже 0,9988
 на 256 фрагментах, так что индекс остаётся однородным. Исследование ЛЕС
 (LES_LEMONADE_PERFORMANCE_2026-11-26) дало то же отношение: 48 длинных
@@ -39,7 +44,11 @@ DEFAULT_PORT = 18097
 DEFAULT_ARGS = ["--parallel", "1", "--ctx-size", "8192", "--batch-size", "2048",
                 "--ubatch-size", "2048", "-ngl", "99"]
 DEFAULT_MIN_PARITY = 0.999
-DEFAULT_BATCH = 8   # fastest measured with --parallel 1 (8.6 texts/s against 6.5 at 32)
+# End-to-end on 8 real project PDFs (10 746 chunks, 2026-12-07): batch 8 gave
+# 6.8 chunks/s, batch 64 7.35 (fewer per-batch round trips and thermal checks);
+# LES measured the same, 7.4 at 64. A bare embedding probe favoured 8, but the
+# indexer pays per batch.
+DEFAULT_BATCH = 64
 # After a failed start or parity check, stay on CPU this long before trying
 # again: otherwise every file of the night would start and probe a server.
 RETRY_AFTER_SECONDS = 3600.0
@@ -106,6 +115,12 @@ class NightGpuEmbedder:
         self.url: str | None = None
         self.last_reason = ""
         self._retry_at = 0.0
+        # Several night workers share one server: start, stop and the GPU
+        # check happen under one lock, and the server is stopped only when
+        # no worker is in the middle of a document.
+        import threading
+        self._lock = threading.RLock()
+        self._users = 0
 
     # ── GPU availability ────────────────────────────────────────────────
     def _lemonade_health(self) -> dict:
@@ -164,6 +179,27 @@ class NightGpuEmbedder:
         return min(_cos(a, b) for a, b in zip(cpu, gpu))
 
     def ensure(self) -> str | None:
+        with self._lock:
+            return self._ensure()
+
+    def acquire(self) -> dict:
+        """Environment for one indexer run; pair with release()."""
+        with self._lock:
+            env = self.env()
+            self._users += 1
+            return env
+
+    def release(self) -> None:
+        with self._lock:
+            self._users = max(0, self._users - 1)
+
+    def release_if_idle(self) -> None:
+        """Stop the server outside the window once no run uses it."""
+        with self._lock:
+            if self._users == 0:
+                self.stop()
+
+    def _ensure(self) -> str | None:
         """URL of a verified GPU embedder, or None to stay on CPU."""
         if not self.cfg.get("enabled", True):
             self.last_reason = "disabled in config"

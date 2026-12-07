@@ -250,12 +250,13 @@ class WatcherSerializationTests(unittest.TestCase):
         queue.push(IndexTask(priority=Priority.DEFERRED, path=Path("big.pdf"), action="index"))
         calls = []
         night = Mock()
-        night.env.return_value = {"FLYING_RAG_EMBED_URL": "http://127.0.0.1:18097/v1/embeddings"}
+        night.acquire.return_value = {"FLYING_RAG_EMBED_URL": "http://127.0.0.1:18097/v1/embeddings"}
         worker = main.SequentialWatcherWorker(
             queue, run_indexer=lambda path, env=None: calls.append((path.name, env)), night=night)
         worker.run_once(timeout=0, drain_deferred=True)
         self.assertEqual("http://127.0.0.1:18097/v1/embeddings",
                          calls[0][1]["FLYING_RAG_EMBED_URL"])
+        night.release.assert_called_once_with()
 
     def test_night_window_parsing(self):
         self.assertEqual((1, 7), main.night_window({}))

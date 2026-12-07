@@ -237,17 +237,23 @@ class SequentialWatcherWorker:
                     self._delete_path(task.path)
             else:
                 env = None
+                acquired = False
                 if drain_deferred and self._night is not None:
                     try:
-                        env = self._night.env()
+                        env = self._night.acquire()
+                        acquired = True
                     except Exception as exc:
                         _log(f"[worker] GPU embedder unavailable: {exc}")
                 gpu = bool(env and env.get("FLYING_RAG_EMBED_URL"))
                 _log(f"[worker] indexing {task.path.name}" + (" [GPU]" if gpu else ""))
-                if env is not None:
-                    self._run_indexer(task.path, env=env)
-                else:
-                    self._run_indexer(task.path)
+                try:
+                    if env is not None:
+                        self._run_indexer(task.path, env=env)
+                    else:
+                        self._run_indexer(task.path)
+                finally:
+                    if acquired:
+                        self._night.release()
             return True
         except Exception as exc:
             _log(
@@ -272,7 +278,7 @@ class SequentialWatcherWorker:
                 stopping = stop_event.is_set()
                 night = (not stopping) and in_window(self._now().hour, self._window)
                 if not night and self._night is not None:
-                    self._night.stop()
+                    self._night.release_if_idle()
                 busy = night and self._queue.size() > 0
                 if busy != awake:
                     _keep_awake(busy)
@@ -464,6 +470,9 @@ def start_watcher(cfg: dict) -> tuple | None:
         stop_event = threading.Event()
         t = threading.Thread(target=worker.run, args=(stop_event,), daemon=True)
         t.start()
+        # One worker on purpose. Measured 2026-12-07 on 8 project PDFs: three
+        # files at once against the one-slot GPU server timed out and failed
+        # 7 of 8 documents; LES's best case for parallel parsing was +11 %.
         threading.Thread(target=_reconcile_loop, args=(cfg, q, stop_event, window),
                          name="watcher-reconcile", daemon=True).start()
         _log(f"[watcher] monitoring {len(folders)} folder(s); night window "

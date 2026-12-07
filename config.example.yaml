@@ -40,7 +40,8 @@ indexing:
 # Ночью отложенные документы эмбеддятся на iGPU отдельным Vulkan llama-server
 # с той же моделью, если GPU свободен: в Lemonade нет модели на GPU-бэкенде и нет
 # чужого GPU-сервера llama.cpp. Перед работой векторы сверяются с CPU
-# (min_parity). Замер на Radeon 890M: CPU 1,5 текста/с, Vulkan 6,5 текста/с.
+# (min_parity). Замер на Radeon 890M: сквозная индексация PDF — 7,35 фрагмента/с
+# на GPU (пакет 64) против ~1 на CPU; второй эмбеддер рядом с GPU замедляет оба.
 # См. watcher/night_gpu.py.
 embedder:
   night_gpu:
@@ -50,6 +51,7 @@ embedder:
     # model_path: по умолчанию берётся из запуска эмбеддера в Lemonade
     args: [--parallel, "1", --ctx-size, "8192", --batch-size, "2048", --ubatch-size, "2048", -ngl, "99"]
     min_parity: 0.999
+    batch_size: 64
 
 # Lemonade server (https://lemonade-server.ai) с включёнными embeddings.
 lemonade:

@@ -1,5 +1,11 @@
+"""Manual check: search the external LES Qdrant collection (needs LES running).
+
+Not a unit test - it talks to a live service. Run: python scripts/try_les_qdrant.py
+"""
 import os
+from pathlib import Path
 import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from rag_server.tools import search_documents
 import json
 

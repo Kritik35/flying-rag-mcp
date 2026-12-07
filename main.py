@@ -2,6 +2,7 @@
 from __future__ import annotations
 import asyncio
 from collections import deque
+import os
 import subprocess
 import sys
 import threading
@@ -78,7 +79,7 @@ class CoalescingIndexQueue:
             self._tasks.append(task)
             self._pending[key] = task
 
-    def pop_immediate(self, timeout: float = 0.1):
+    def pop_immediate(self, timeout: float = 0.1, allow_pressure: bool = True):
         from watcher.queue import Priority
         with self._ready:
             for task in self._tasks:
@@ -94,7 +95,7 @@ class CoalescingIndexQueue:
                     self._active.add(key)
                     self._ready.notify_all()
                     return task
-            if self._pressure:
+            if self._pressure and allow_pressure:
                 # Under sustained saturation, process the oldest deferred task
                 # early so the bounded producer cannot deadlock watchdog.
                 if self._tasks:
@@ -180,20 +181,54 @@ class CoalescingIndexQueue:
             return len(self._tasks) + len(self._overflow)
 
 
+DEFAULT_NIGHT_WINDOW = (1, 7)
+# Set by _shutdown_watcher_runtime: a running indexer is killed, not awaited.
+_INDEXER_ABORT = threading.Event()
+WATCHER_QUEUE_SIZE = 16384
+
+
+def night_window(cfg: dict | None = None) -> tuple[int, int]:
+    """Local hours [start, end) when deferred documents are indexed.
+
+    `indexing.night_window: "01:00-07:00"` in config. It used to be the single
+    hour 02:00, which a sleeping laptop missed entirely.
+    """
+    try:
+        raw = str(((cfg or {}).get("indexing") or {}).get("night_window", "")).strip()
+        if raw:
+            start, end = (int(part.split(":")[0]) for part in raw.split("-", 1))
+            if 0 <= start <= 23 and 0 <= end <= 24 and start != end:
+                return start, end
+    except (ValueError, TypeError):
+        pass
+    return DEFAULT_NIGHT_WINDOW
+
+
+def in_window(hour: int, window: tuple[int, int]) -> bool:
+    start, end = window
+    return start <= hour < end if start < end else (hour >= start or hour < end)
+
+
 class SequentialWatcherWorker:
     """Processes watcher tasks one at a time and releases their coalescing key."""
 
-    def __init__(self, index_queue, run_indexer=None, delete_path=None) -> None:
+    def __init__(self, index_queue, run_indexer=None, delete_path=None, *,
+                 window: tuple[int, int] | None = None, night=None, now=None) -> None:
         self._queue = index_queue
         self._run_indexer = run_indexer or _run_indexer
         self._delete_path = delete_path
+        self._window = window or DEFAULT_NIGHT_WINDOW
+        self._night = night
+        self._now = now or datetime.now
 
-    def run_once(self, timeout: float = 1.0, *, drain_deferred: bool = False) -> bool:
-        task = (
-            self._queue.pop_any(timeout=timeout)
-            if drain_deferred
-            else self._queue.pop_immediate(timeout=timeout)
-        )
+    def run_once(self, timeout: float = 1.0, *, drain_deferred: bool = False,
+                 stopping: bool = False) -> bool:
+        if drain_deferred:
+            task = self._queue.pop_any(timeout=timeout)
+        elif stopping:
+            task = self._queue.pop_immediate(timeout=timeout, allow_pressure=False)
+        else:
+            task = self._queue.pop_immediate(timeout=timeout)
         if task is None:
             return False
         try:
@@ -201,8 +236,18 @@ class SequentialWatcherWorker:
                 if self._delete_path is not None:
                     self._delete_path(task.path)
             else:
-                _log(f"[worker] indexing {task.path.name}")
-                self._run_indexer(task.path)
+                env = None
+                if drain_deferred and self._night is not None:
+                    try:
+                        env = self._night.env()
+                    except Exception as exc:
+                        _log(f"[worker] GPU embedder unavailable: {exc}")
+                gpu = bool(env and env.get("FLYING_RAG_EMBED_URL"))
+                _log(f"[worker] indexing {task.path.name}" + (" [GPU]" if gpu else ""))
+                if env is not None:
+                    self._run_indexer(task.path, env=env)
+                else:
+                    self._run_indexer(task.path)
             return True
         except Exception as exc:
             _log(
@@ -214,17 +259,28 @@ class SequentialWatcherWorker:
             self._queue.task_done(task)
 
     def run(self, stop_event: threading.Event) -> None:
-        while True:
-            # Keep large documents on the same sequential worker. They are
-            # processed during the local 02:00 maintenance window or on shutdown.
-            processed = self.run_once(
-                timeout=0.5,
-                drain_deferred=stop_event.is_set() or datetime.now().hour == 2,
-            )
-            if stop_event.is_set() and not processed and self._queue.size() == 0:
-                return
-            if not processed and not stop_event.is_set():
-                stop_event.wait(0.2)
+        """Immediate tasks at once; deferred ones in the night window.
+
+        On stop only immediate tasks (small files, deletions) are finished.
+        Draining the deferred queue on shutdown meant hours: a stop waited for
+        every large PDF, at up to four hours each. What is left is found again
+        by the reconcile scan at the next start (watcher.reconcile).
+        """
+        try:
+            while True:
+                stopping = stop_event.is_set()
+                night = (not stopping) and in_window(self._now().hour, self._window)
+                if not night and self._night is not None:
+                    self._night.stop()
+                processed = self.run_once(timeout=0.5, drain_deferred=night,
+                                          stopping=stopping)
+                if stopping and not processed and not self._queue.has_immediate():
+                    return
+                if not processed and not stopping:
+                    stop_event.wait(0.2)
+        finally:
+            if self._night is not None:
+                self._night.stop()
 
 
 def _log(msg: str) -> None:
@@ -300,7 +356,7 @@ def warmup(cfg: dict) -> None:
     _log("[warmup] done — MCP ready")
 
 
-def _run_indexer(path: Path) -> None:
+def _run_indexer(path: Path, env: dict | None = None) -> None:
     """Запускает indexer.py для одного файла/папки под сторожем.
 
     Раньше здесь был `process.wait()` без таймаута, вывод в DEVNULL и
@@ -314,7 +370,7 @@ def _run_indexer(path: Path) -> None:
     from watcher.indexer_run import IndexerStalled, IndexerTimedOut, run_indexer
 
     try:
-        run_indexer(path)
+        run_indexer(path, env=env, abort=_INDEXER_ABORT)
     except (IndexerStalled, IndexerTimedOut) as exc:
         _record_watcher_failure(path, exc)
         raise
@@ -347,7 +403,11 @@ def start_watcher(cfg: dict) -> tuple | None:
             _log("[watcher] нет watched_folders в config.yaml, пропускаем")
             return None
 
-        q = CoalescingIndexQueue()
+        # Room for a whole corpus: the reconcile scan can queue thousands of
+        # documents, and a full queue switches to pressure mode, which indexes
+        # large PDFs in the daytime on the CPU the user is working on.
+        _INDEXER_ABORT.clear()
+        q = CoalescingIndexQueue(maxsize=WATCHER_QUEUE_SIZE)
         watcher = FolderWatcher(folders, q)
         watcher.start()
 
@@ -367,17 +427,56 @@ def start_watcher(cfg: dict) -> tuple | None:
             except Exception as de:
                 _log(f"[worker] delete WARN {path.name}: {de}")
 
-        worker = SequentialWatcherWorker(q, delete_path=_delete_path)
+        night = None
+        try:
+            from watcher.night_gpu import NightGpuEmbedder
+            night = NightGpuEmbedder(cfg)
+        except Exception as ne:
+            _log(f"[watcher] night GPU embedder disabled: {ne}")
+        window = night_window(cfg)
+        worker = SequentialWatcherWorker(q, delete_path=_delete_path, window=window, night=night)
 
         stop_event = threading.Event()
         t = threading.Thread(target=worker.run, args=(stop_event,), daemon=True)
         t.start()
-        _log(f"[watcher] monitoring {len(folders)} folder(s)")
+        threading.Thread(target=_reconcile_loop, args=(cfg, q, stop_event, window),
+                         name="watcher-reconcile", daemon=True).start()
+        _log(f"[watcher] monitoring {len(folders)} folder(s); night window "
+             f"{window[0]:02d}:00-{window[1]:02d}:00")
         return watcher, q, stop_event, t
 
     except Exception as e:
         _log(f"[watcher] WARN: {e}")
         return None
+
+
+def _reconcile_once(cfg: dict, index_queue) -> None:
+    from config_loader import data_dir, resolve
+    from watcher import reconcile
+
+    plan = reconcile.plan(cfg.get("watched_folders", []),
+                          resolve(cfg["storage"]["metadata_db"]), data_dir=data_dir())
+    _log(f"[watcher] reconcile: {plan.summary()}")
+    reconcile.enqueue(plan, index_queue)
+
+
+def _reconcile_loop(cfg: dict, index_queue, stop_event: threading.Event,
+                    window: tuple[int, int]) -> None:
+    """Reconcile at start, then once a night when the window opens."""
+    last_night = None
+    first = True
+    while not stop_event.is_set():
+        now = datetime.now()
+        due = first or (in_window(now.hour, window) and last_night != now.date())
+        if due:
+            try:
+                _reconcile_once(cfg, index_queue)
+            except Exception as exc:
+                _log(f"[watcher] reconcile failed: {type(exc).__name__}: {exc}")
+            if in_window(now.hour, window):
+                last_night = now.date()
+            first = False
+        stop_event.wait(60)
 
 
 WATCHER_RETRY_SECONDS = 60.0
@@ -418,11 +517,18 @@ def start_single_watcher(cfg: dict, stop: threading.Event,
 
 
 def _shutdown_watcher_runtime(runtime: tuple | None) -> None:
-    """Stop new events, drain immediate writes, then wait without interrupting them."""
+    """Stop new events, abort a running indexer, finish immediate tasks.
+
+    The indexer is killed rather than awaited: a large PDF takes hours, and a
+    stop that waits for it cannot be told from a hang. Its document is
+    committed whole or not at all and is picked up again by the reconcile
+    scan at the next start.
+    """
     if runtime is None:
         return
     watcher, index_queue, stop_event, worker_thread = runtime
     watcher.stop()
+    _INDEXER_ABORT.set()
     stop_event.set()
     index_queue.wake()
     worker_thread.join()
@@ -524,10 +630,20 @@ def main():
         print("Flying RAG MCP Daemon started")
         init_storage(cfg)
         warmup(cfg)
-        claimed = start_single_watcher(cfg, threading.Event())
-        if claimed is None:
+        from config_loader import resolve
+        from storage.write_lock import holder, try_hold
+        store = resolve(cfg["storage"]["lancedb_path"])
+        lock = try_hold(store, owner=f"daemon watcher pid {os.getpid()}")
+        if lock is None:
+            who = holder(store, kind="watcher")
+            print(f"Error: the corpus already has a watcher (pid {who.get('pid', '?')})")
+            sys.exit(1)
+        runtime = start_watcher(cfg)
+        if runtime is None:
+            lock.release()
             print("Error: Watcher failed to start in daemon mode")
             sys.exit(1)
+        claimed = (runtime, lock)
 
         print("Daemon running. Press Ctrl+C to stop.")
         watcher_data, lock = claimed

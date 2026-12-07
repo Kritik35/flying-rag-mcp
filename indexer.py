@@ -87,6 +87,11 @@ def prepare_chunks_for_upsert(
     Taking the cached row's id gave identical passages within one document the
     same id, and a document's rows could no longer be replaced in one commit
     keyed on (doc_id, chunk_id).
+
+    A hit counts only when the remembered row still holds the same text: ids
+    are positional, so after a replacement the id can point at another
+    passage. Every chunk is returned for the cache, hits included, so the
+    cache follows the rows this commit writes instead of the ones it replaces.
     """
     from embedder.batcher import EmbeddingResult
 
@@ -101,7 +106,8 @@ def prepare_chunks_for_upsert(
         cached_vector = None
 
         if cached:
-            cached_vector = get_chunk_vector_fn(lance_path, cached["vector_id"])
+            cached_vector = get_chunk_vector_fn(lance_path, cached["vector_id"],
+                                                text_hash=c_hash)
 
         if cached and cached_vector is not None:
             embeddings_for_upsert.append(
@@ -111,11 +117,11 @@ def prepare_chunks_for_upsert(
             chunks_to_embed.append((c, c_hash))
 
         chunks_for_upsert.append(c)
+        new_cache_items.append((c, c_hash))
 
     if chunks_to_embed:
         new_embeddings = embed_fn([item[0] for item in chunks_to_embed])
         embeddings_for_upsert.extend(new_embeddings)
-        new_cache_items.extend((c, c_hash) for c, c_hash in chunks_to_embed)
 
     return chunks_for_upsert, embeddings_for_upsert, new_cache_items
 

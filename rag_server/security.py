@@ -161,9 +161,13 @@ class BearerAndPolicyASGI:
             await resp(scope, receive, send)
             return
 
-        tok = auth[7:].strip()
-        is_admin = bool(self.admin_token and hmac.compare_digest(tok, self.admin_token))
-        is_read = hmac.compare_digest(tok, self.read_token)
+        # Compare bytes: compare_digest refuses str with non-ASCII characters,
+        # and a header decoded as latin-1 can carry them. That was a 500
+        # instead of a 401.
+        tok = auth[7:].strip().encode("latin-1", "replace")
+        is_admin = bool(self.admin_token
+                        and hmac.compare_digest(tok, self.admin_token.encode("utf-8")))
+        is_read = hmac.compare_digest(tok, self.read_token.encode("utf-8"))
         if not (is_read or is_admin):
             resp = JSONResponse(
                 {"error": "invalid_bearer_token"},

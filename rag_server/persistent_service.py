@@ -74,6 +74,57 @@ def acquire_singleton_lock(lock_path: Path, port: int):
     return f
 
 
+async def serve_with_listener_watch(make_server, *, listener_alive, stop_requested,
+                                    probe_seconds: float = 15.0, misses_to_restart: int = 2,
+                                    on_lost=None, on_ready=None) -> int:
+    """Serve until a stop is requested; rebuild the server if its socket dies.
+
+    On Windows the Proactor loop closes a listening socket for good when an
+    accept fails (WinError 64, a client that left before it was accepted).
+    On 2026-12-06 P2 ran on for a day with its watcher and indexer while every
+    client got "connection refused". `listener_alive` probes the port; after
+    `misses_to_restart` failed probes the server is told to exit and a new one
+    is built. Returns the number of restarts.
+    """
+    restarts = 0
+    while True:
+        server = make_server()
+        lost = {"lost": False}
+
+        async def _probe():
+            while not getattr(server, "started", False):
+                if server.should_exit:
+                    return
+                await asyncio.sleep(0.05)
+            misses = 0
+            while not server.should_exit:
+                await asyncio.sleep(probe_seconds)
+                if server.should_exit or stop_requested():
+                    return
+                if await listener_alive():
+                    misses = 0
+                    continue
+                misses += 1
+                if misses >= misses_to_restart:
+                    lost["lost"] = True
+                    if on_lost is not None:
+                        on_lost()
+                    server.should_exit = True
+                    return
+
+        if on_ready is not None:
+            on_ready(server, restarts)
+        probe = asyncio.create_task(_probe())
+        try:
+            await server.serve()
+        finally:
+            probe.cancel()
+        if not lost["lost"] or stop_requested():
+            return restarts
+        restarts += 1
+        await asyncio.sleep(min(1.0, probe_seconds))
+
+
 def serve_persistent(
     *,
     host: str = "127.0.0.1",
@@ -93,6 +144,7 @@ def serve_persistent(
     log_file: Path | None = None,
     readonly_lancedb: bool = False,
     watch_folders: bool = False,
+    listener_probe_seconds: float = 15.0,
 ) -> None:
     if host not in ("127.0.0.1", "::1", "localhost"):
         raise ValueError(f"Refusing non-loopback bind host: {host}")
@@ -238,47 +290,51 @@ def serve_persistent(
         allowed_origins=[origin],
     )
 
-    if sdk_mode == "P2":
-        async def on_list_tools(ctx, params):
-            return mt.ListToolsResult(tools=_make_tools_list())
+    def _make_base_asgi():
+        """A fresh MCP app: a session manager runs once per instance, so a
+        restarted listener needs a new one."""
+        if sdk_mode == "P2":
+            async def on_list_tools(ctx, params):
+                return mt.ListToolsResult(tools=_make_tools_list())
 
-        async def on_call_tool(ctx, params):
-            return await _run_tool(params.name, params.arguments or {}, _next_req_tag())
+            async def on_call_tool(ctx, params):
+                return await _run_tool(params.name, params.arguments or {}, _next_req_tag())
 
-        app = Server(
-            "flying-rag",
-            on_list_tools=on_list_tools,
-            on_call_tool=on_call_tool,
-            get_tool_input_schema=input_schemas.get,
-        )
-        base_asgi = app.streamable_http_app(host=host, json_response=True, transport_security=sec_policy)
-    else:
-        app = Server("flying-rag")
+            app = Server(
+                "flying-rag",
+                on_list_tools=on_list_tools,
+                on_call_tool=on_call_tool,
+                get_tool_input_schema=input_schemas.get,
+            )
+            return app.streamable_http_app(host=host, json_response=True, transport_security=sec_policy)
+        else:
+            app = Server("flying-rag")
 
-        @app.list_tools()
-        async def _p1_list():
-            return _make_tools_list()
+            @app.list_tools()
+            async def _p1_list():
+                return _make_tools_list()
 
-        @app.call_tool()
-        async def _p1_call(name: str, arguments: dict):
-            res = await _run_tool(name, arguments or {}, _next_req_tag())
-            if res.isError:
-                raise RuntimeError(res.content[0].text)
-            return res.content
+            @app.call_tool()
+            async def _p1_call(name: str, arguments: dict):
+                res = await _run_tool(name, arguments or {}, _next_req_tag())
+                if res.isError:
+                    raise RuntimeError(res.content[0].text)
+                return res.content
 
-        from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
-        manager = StreamableHTTPSessionManager(app=app, json_response=True, security_settings=sec_policy)
+            from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+            manager = StreamableHTTPSessionManager(app=app, json_response=True, security_settings=sec_policy)
 
-        class _Endpoint:
-            async def __call__(self, scope, receive, send):
-                await manager.handle_request(scope, receive, send)
+            class _Endpoint:
+                async def __call__(self, scope, receive, send):
+                    await manager.handle_request(scope, receive, send)
 
-        @asynccontextmanager
-        async def _lifespan(_app):
-            async with manager.run():
-                yield
+            @asynccontextmanager
+            async def _lifespan(_app):
+                async with manager.run():
+                    yield
 
-        base_asgi = Starlette(routes=[Route("/mcp", _Endpoint(), methods=["GET", "POST", "DELETE"])], lifespan=_lifespan)
+            return Starlette(routes=[Route("/mcp", _Endpoint(), methods=["GET", "POST", "DELETE"])], lifespan=_lifespan)
+
 
     import platform
     import sqlite3
@@ -292,6 +348,7 @@ def serve_persistent(
     }
 
     watcher_runtime = None
+    listener_state = {"restarts": 0, "server": None}
 
     def _health_state():
         return {
@@ -313,29 +370,34 @@ def serve_persistent(
             "completed_workers": admission.completed_workers,
             "cancelled_queued": admission.cancelled_queued,
             "cancelled_active": admission.cancelled_active,
+            "listener_restarts": listener_state["restarts"],
         }
 
-    protected_asgi = BearerAndPolicyASGI(
-        base_asgi,
-        read_token=read_token,
-        admin_token=admin_token,
-        state_fn=_health_state,
-        allow_mutations=allow_mutations,
-    )
+    def _protected_asgi():
+        return BearerAndPolicyASGI(
+            _make_base_asgi(),
+            read_token=read_token,
+            admin_token=admin_token,
+            state_fn=_health_state,
+            allow_mutations=allow_mutations,
+        )
 
     drain_result_holder: dict = {}
 
+    async def _listener_alive() -> bool:
+        try:
+            _r, w = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=3)
+            w.close()
+            try:
+                await w.wait_closed()
+            except Exception:
+                pass
+            return True
+        except Exception:
+            return False
+
     async def _serve():
         nonlocal watcher_runtime
-        config = uvicorn.Config(
-            protected_asgi,
-            host=host,
-            port=port,
-            log_level="warning",
-            access_log=False,
-            timeout_graceful_shutdown=graceful_shutdown_timeout,
-        )
-        server = uvicorn.Server(config)
 
         async def _watch_stop():
             while not stop_path.exists():
@@ -345,7 +407,9 @@ def serve_persistent(
             # Brief drain-announcement window so /health reports 503 stopping
             # and queued/new HTTP calls receive explicit shutting_down before socket close.
             await asyncio.sleep(0.4)
-            server.should_exit = True
+            current = listener_state["server"]
+            if current is not None:
+                current.should_exit = True
 
         watcher_task = asyncio.create_task(_watch_stop())
         folder_lock = None
@@ -359,8 +423,36 @@ def serve_persistent(
                 watcher_runtime = lifecycle.start_watcher(cfg)
                 if watcher_runtime is None:
                     raise RuntimeError("Could not start the configured folder watcher")
-            tracer.emit("server_ready", port=port, mode=sdk_mode)
-            await server.serve()
+            def _make_server():
+                return uvicorn.Server(uvicorn.Config(
+                    _protected_asgi(),
+                    host=host,
+                    port=port,
+                    log_level="warning",
+                    access_log=False,
+                    timeout_graceful_shutdown=graceful_shutdown_timeout,
+                ))
+
+            def _ready(server, restarts):
+                listener_state["server"] = server
+                listener_state["restarts"] = restarts
+                tracer.emit("server_ready", port=port, mode=sdk_mode, restarts=restarts)
+
+            def _lost():
+                tracer.emit("listener_lost", port=port)
+                logging.getLogger("flying_rag.persistent").error(
+                    "listener on %s:%s is gone; restarting it", host, port)
+                print(f"[p2] listener on {host}:{port} is gone; restarting it",
+                      file=sys.stderr, flush=True)
+
+            await serve_with_listener_watch(
+                _make_server,
+                listener_alive=_listener_alive,
+                stop_requested=lambda: admission.shutting_down or stop_path.exists(),
+                probe_seconds=listener_probe_seconds,
+                on_lost=_lost,
+                on_ready=_ready,
+            )
             drain_res = await admission.drain(timeout=drain_timeout)
             drain_result_holder.update(drain_res)
             tracer.emit("server_stopped", **drain_res)

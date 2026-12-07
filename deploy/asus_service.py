@@ -17,7 +17,7 @@ LOCAL = ROOT / "local"
 STATE = LOCAL / "p2-state"
 RUNTIME = LOCAL / "runtime"
 EXE = RUNTIME / "p2/Scripts/python.exe"
-RELEASE = "b9470c60bb7437e93b327bdfcf5d6ed33916ae72"
+RELEASE = "b9470c60bb7437e93b327bdfcf5d6ed33916ae72"  # the checkout must descend from it
 PORT = 38093
 EXPECTED = {"python": "3.12.16", "sqlite": "3.54.1", "mcp": "2.3.0", "lancedb": "0.39.0"}
 CONFIG = ROOT / "config.yaml"
@@ -52,17 +52,39 @@ def verify_source():
             "Unexpected runtime")
     return {"revision": revision, "runtime": runtime}
 
-def health():
-    f = STATE / f"flyingrag_mcp_{PORT}.token.json"
-    h = http.client.HTTPConnection("127.0.0.1", PORT, timeout=3)
+def _token():
+    return json.loads((STATE / f"flyingrag_mcp_{PORT}.token.json").read_bytes())["token"]
+
+
+def owner():
+    """The P2 process named by the singleton record, if it is still alive.
+
+    HTTP can be gone while the process is not: on 2026-12-06 a failed accept
+    closed the listening socket and P2 ran on for a day with its watcher and
+    indexer, refusing every connection. Health alone took that for "stopped".
+    """
+    meta = STATE / f"flyingrag_mcp_{PORT}.meta.json"
     try:
-        h.request("GET", "/health", headers={"Authorization":"Bearer "+json.loads(f.read_bytes())["token"]})
+        pid = int(json.loads(meta.read_text(encoding="utf-8"))["pid"])
+        process = psutil.Process(pid)
+        argv = process.cmdline()
+    except (OSError, ValueError, KeyError, psutil.Error):
+        return None
+    if "rag_server.persistent_service" not in argv or str(STATE) not in argv:
+        return None
+    return process
+
+
+def health():
+    h = http.client.HTTPConnection("127.0.0.1", PORT, timeout=5)
+    try:
+        h.request("GET", "/health", headers={"Authorization": "Bearer " + _token()})
         rsp = h.getresponse()
         if rsp.status == 503:
             return None
         require(rsp.status == 200, "P2 authentication failed")
         value = json.loads(rsp.read())
-    except ConnectionRefusedError:
+    except (ConnectionRefusedError, ConnectionResetError, TimeoutError, OSError):
         return None
     finally:
         h.close()
@@ -71,11 +93,24 @@ def health():
     require(value["mode"] == "P2" and not value["mutations_allowed"] and value["runtime"] == EXPECTED and value["watcher_active"], "Unexpected service mode")
     return value
 
+
+def status():
+    value = health()
+    if value:
+        return value
+    process = owner()
+    if process is not None:
+        return {"status": "listener_down", "pid": process.pid,
+                "hint": "P2 is running but not accepting connections; run restart"}
+    return None
+
 def start():
     revision = verify_source()["revision"]
     running = health()
     if running:
         return running
+    if owner() is not None:
+        stop()  # alive without a listener: restart it
     stop = STATE / ("graceful-" + uuid.uuid4().hex + ".stop")
     args = [str(EXE), "-B", "-m", "rag_server.persistent_service", "--port", str(PORT),
             "--config", str(CONFIG), "--state-dir", str(STATE), "--stop-file", str(stop),
@@ -94,27 +129,51 @@ def start():
     stop.touch()
     raise RuntimeError("P2 startup timed out")
 
-def stop():
-    value = health()
-    if not value:
-        return {"stopped":True}
-    require(not value["active_workers"] and not value["admitted"], "FlyingRAG has a request in flight")
-    process = psutil.Process(value["pid"])
+def _stop_marker(process):
     argv = process.cmdline()
     marker = Path(argv[argv.index("--stop-file") + 1])
     require(marker.parent == STATE and marker.name.startswith("graceful-"), "Unexpected stop marker")
+    return marker
+
+
+def stop(wait=120):
+    value = health()
+    process = owner()
+    if value:
+        require(not value["active_workers"] and not value["admitted"], "FlyingRAG has a request in flight")
+        process = psutil.Process(value["pid"])
+    if process is None:
+        return {"stopped": True}
+    marker = _stop_marker(process)
     marker.touch()
-    process.wait(60)
+    try:
+        # The watcher aborts a running indexer on stop; its document is
+        # committed whole or not at all and is reconciled at the next start.
+        process.wait(wait)
+        forced = False
+    except psutil.TimeoutExpired:
+        for child in process.children(recursive=True):
+            try:
+                child.kill()
+            except psutil.Error:
+                pass
+        process.kill()
+        process.wait(30)
+        forced = True
     marker.unlink(missing_ok=True)
-    return {"stopped":True,"pid":value["pid"]}
+    return {"stopped": True, "pid": process.pid, "forced": forced}
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=["start","stop","status","restart","verify"])
+    parser.add_argument("action", choices=["start","stop","status","restart","verify","watchdog"])
     action = parser.parse_args().action
     if action == "restart":
         stop()
         value = start()
+    elif action == "watchdog":
+        # For a scheduled check: restart only a P2 that lost its listener.
+        current = status()
+        value = start() if current and current.get("status") == "listener_down" else current
     else:
-        value = {"start":start,"stop":stop,"status":health,"verify":verify_source}[action]()
+        value = {"start":start,"stop":stop,"status":status,"verify":verify_source}[action]()
     print(json.dumps(value))

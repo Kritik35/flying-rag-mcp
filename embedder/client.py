@@ -32,7 +32,10 @@ class LemonadeEmbeddingProvider(EmbeddingProvider):
         base_url = emb_cfg.get("base_url", lemonade_cfg.get("base_url", ""))
         default_url = f"{base_url.rstrip('/')}/embeddings" if base_url else LEMONADE_URL
 
-        self.url = emb_cfg.get("url", lemonade_cfg.get("url", default_url))
+        # FLYING_RAG_EMBED_URL: the night GPU embedder (watcher.night_gpu)
+        # hands an indexer run a verified server with the same model.
+        self.url = (os.environ.get("FLYING_RAG_EMBED_URL", "").strip()
+                    or emb_cfg.get("url", lemonade_cfg.get("url", default_url)))
         self.model = emb_cfg.get("model", lemonade_cfg.get("model", MODEL))
         self.timeout = float(emb_cfg.get("timeout_sec", lemonade_cfg.get("timeout_sec", TIMEOUT)))
         # A server that omits the model field cannot be verified. Default is to

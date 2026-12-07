@@ -89,6 +89,24 @@ class ReplaceDocumentTests(unittest.TestCase):
             self.vs.replace_document(self.store, a_id, dup, dupe, dim=DIM)
         self.assertEqual(sorted(r["text"] for r in self._rows(a_id)), ["old text 0", "old text 1"])
 
+    def test_a_cached_id_now_holding_other_text_is_not_reused(self):
+        # Chunk ids are positional. After a replacement the id a chunk_cache
+        # entry remembers holds another passage; its vector must not be given
+        # to the cached text.
+        a_id, a1, a1e = _doc(r"C:\docs\a.pdf", 2, "old")
+        self.vs.replace_document(self.store, a_id, a1, a1e, dim=DIM)
+        old_hash = hashlib.sha256(a1[0].text.encode("utf-8")).hexdigest()
+        self.assertIsNotNone(self.vs.get_chunk_vector(
+            self.store, a1[0].chunk_id, dim=DIM, text_hash=old_hash))
+
+        _, a2, a2e = _doc(r"C:\docs\a.pdf", 2, "new")
+        self.vs.replace_document(self.store, a_id, a2, a2e, dim=DIM)
+        self.assertIsNone(self.vs.get_chunk_vector(
+            self.store, a1[0].chunk_id, dim=DIM, text_hash=old_hash))
+        new_hash = hashlib.sha256(a2[0].text.encode("utf-8")).hexdigest()
+        self.assertIsNotNone(self.vs.get_chunk_vector(
+            self.store, a2[0].chunk_id, dim=DIM, text_hash=new_hash))
+
     def test_an_empty_new_version_removes_the_document(self):
         a_id, a1, a1e = _doc(r"C:\docs\a.pdf", 2, "old")
         self.vs.replace_document(self.store, a_id, a1, a1e, dim=DIM)

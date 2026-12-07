@@ -767,10 +767,11 @@ def search_documents(
             cache.store(query, None, final, scope_key=scope_key)
 
         # ── ColPali visual hits (drawings) — kept OUT of the text results list
-        # to preserve the result contract; surfaced via include_visual / debug
-        # / the dedicated search_drawings tool. ─────────────────────────────
+        # to preserve the result contract; surfaced via include_visual or the
+        # dedicated search_drawings tool. debug alone never calls the visual
+        # backend: with backend=api that would send the query outside. ─────
         visual_hits: list[dict] = []
-        if include_visual or debug:
+        if include_visual:
             try:
                 from embedder.colpali import is_enabled as _cp_on, search_visual
                 if _cp_on():
@@ -1143,6 +1144,7 @@ def reindex_path(path: str, force: bool = False, use_cache: bool = True) -> dict
     try:
         proc = subprocess.Popen(
             build_reindex_command(sys.executable, str(indexer), target, force=force, use_cache=use_cache),
+            stdin=subprocess.DEVNULL,  # never the server's JSON-RPC channel
             stderr=stderr_handle,
             stdout=stdout_handle,
             creationflags=CREATE_NO_WINDOW,

@@ -42,17 +42,42 @@ _WARNED = False
 
 
 def _cfg() -> dict:
+    """The colpali section of the active config (FLYING_RAG_CONFIG honoured)."""
     try:
-        import yaml
-        with open(ROOT / "config.yaml", encoding="utf-8") as f:
-            return (yaml.safe_load(f) or {}).get("colpali", {}) or {}
+        from config_loader import load_config
+        return (load_config() or {}).get("colpali", {}) or {}
     except Exception:
         return {}
 
 
+_CONSENT_WARNED = False
+
+
+def external_allowed(cfg: dict) -> bool:
+    """May page images and queries leave the machine?
+
+    backend: api sends rendered pages of indexed PDFs, project drawings
+    included, and the query text to the provider. That needs its own
+    decision: colpali.allow_external: true. A local backend sends nothing.
+    """
+    if str(cfg.get("backend", "off")).lower() != "api":
+        return True
+    return cfg.get("allow_external") is True
+
+
 def is_enabled() -> bool:
+    global _CONSENT_WARNED
     cfg = _cfg()
-    return bool(cfg.get("enabled", False)) and cfg.get("backend", "off") != "off"
+    if not (bool(cfg.get("enabled", False)) and cfg.get("backend", "off") != "off"):
+        return False
+    if not external_allowed(cfg):
+        if not _CONSENT_WARNED:
+            provider = cfg.get("api_provider") or "jina"
+            print(f"[colpali] backend=api would send documents to {provider}; "
+                  "set colpali.allow_external: true to allow it", file=sys.stderr)
+            _CONSENT_WARNED = True
+        return False
+    return True
 
 
 def _store_path() -> Path:

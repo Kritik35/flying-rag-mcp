@@ -61,7 +61,8 @@ class ParentChildPipelineTests(unittest.TestCase):
                 return {"vector_id": "doc-a_c_cached", "parent_id": "doc-a_p_0000"}
             return None
 
-        def fake_get_chunk_vector(_lance_path, vector_id):
+        def fake_get_chunk_vector(_lance_path, vector_id, text_hash=None):
+            calls.setdefault("verified", []).append(text_hash)
             if vector_id == "doc-a_c_cached":
                 return [0.25, 0.5, 0.75]
             return None
@@ -80,13 +81,18 @@ class ParentChildPipelineTests(unittest.TestCase):
         )
 
         self.assertEqual([c.text for c in chunks_for_upsert], ["cached text", "new text"])
-        self.assertEqual(chunks_for_upsert[0].chunk_id, "doc-a_c_cached")
-        self.assertEqual([e.chunk_id for e in embeddings], ["doc-a_c_cached", "doc-a_c_0001"])
+        # A hit reuses the vector; the chunk keeps its own positional id.
+        self.assertEqual(chunks_for_upsert[0].chunk_id, "doc-a_c_0000")
+        self.assertEqual([e.chunk_id for e in embeddings], ["doc-a_c_0000", "doc-a_c_0001"])
         self.assertEqual(embeddings[0].embedding, [0.25, 0.5, 0.75])
         self.assertEqual(embeddings[1].embedding, [1.0, 1.0, 1.0])
         self.assertEqual(calls["embed"], [["new text"]])
-        self.assertEqual([(c.text, h) for c, h in new_cache_items], [
-            ("new text", prepare_chunks_for_upsert.chunk_hash("new text"))
+        # The cached row is reused only if its text still has the same hash.
+        self.assertEqual(calls["verified"], [prepare_chunks_for_upsert.chunk_hash("cached text")])
+        # The cache is rewritten for every chunk, so it follows the new rows.
+        self.assertEqual([(c.chunk_id, h) for c, h in new_cache_items], [
+            ("doc-a_c_0000", prepare_chunks_for_upsert.chunk_hash("cached text")),
+            ("doc-a_c_0001", prepare_chunks_for_upsert.chunk_hash("new text")),
         ])
 
     def test_prepare_chunks_for_upsert_no_cache_reembeds_cached_text(self):
@@ -104,7 +110,7 @@ class ParentChildPipelineTests(unittest.TestCase):
             calls["cache"] += 1
             return {"vector_id": "doc-a_c_cached", "parent_id": "doc-a_p_0000"}
 
-        def fake_get_chunk_vector(_lance_path, _vector_id):
+        def fake_get_chunk_vector(_lance_path, _vector_id, text_hash=None):
             calls["vectors"] += 1
             return [0.25, 0.5, 0.75]
 

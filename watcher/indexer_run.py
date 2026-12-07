@@ -40,6 +40,14 @@ class IndexerTimedOut(RuntimeError):
     """Процесс превысил жёсткий предел и был убит."""
 
 
+class IndexerAborted(RuntimeError):
+    """Сервис останавливается; индексатор убит, файл вернёт сверка.
+
+    Безопасно в любой момент: документ пишется одной транзакцией LanceDB и
+    одной SQLite, а флаг `reindexing` заставляет переделать прерванный файл.
+    """
+
+
 def tree_cpu_seconds(process) -> Optional[float]:
     """Суммарное процессорное время процесса и всех его потомков."""
     try:
@@ -87,7 +95,8 @@ def watch(process, *, stall_seconds: float, hard_timeout: float,
           cpu_seconds: Optional[Callable] = None,
           kill_tree: Optional[Callable] = None,
           now: Optional[Callable[[], float]] = None,
-          sleep: Optional[Callable[[float], None]] = None) -> int:
+          sleep: Optional[Callable[[float], None]] = None,
+          abort=None) -> int:
     """Дождаться процесса; убить при зависании или превышении предела.
 
     Зависимости разрешаются при вызове, а не при определении функции: иначе
@@ -105,6 +114,9 @@ def watch(process, *, stall_seconds: float, hard_timeout: float,
         rc = process.poll()
         if rc is not None:
             return rc
+        if abort is not None and abort.is_set():
+            kill_tree(process)
+            raise IndexerAborted("служба останавливается")
         t = now()
         if t - started >= hard_timeout:
             kill_tree(process)
@@ -134,7 +146,8 @@ def _settings() -> tuple[float, float]:
 
 
 def run_indexer(path: Path, *, log_path: Optional[Path] = None,
-                python: str = sys.executable) -> None:
+                python: str = sys.executable, env: Optional[dict] = None,
+                abort=None) -> None:
     """Проиндексировать путь; при сбое — исключение с понятной причиной.
 
     stdin не наследуется: у MCP-сервера это канал JSON-RPC, дочернему он не
@@ -156,10 +169,11 @@ def run_indexer(path: Path, *, log_path: Optional[Path] = None,
             stdout=log,
             stderr=subprocess.STDOUT,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            env=env,
         )
         try:
-            rc = watch(process, stall_seconds=stall, hard_timeout=hard)
-        except (IndexerStalled, IndexerTimedOut) as exc:
+            rc = watch(process, stall_seconds=stall, hard_timeout=hard, abort=abort)
+        except (IndexerStalled, IndexerTimedOut, IndexerAborted) as exc:
             log.write(f"=== убит: {exc}\n")
             raise
     if rc:

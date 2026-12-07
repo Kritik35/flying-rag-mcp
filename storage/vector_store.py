@@ -93,13 +93,27 @@ def _get_table(db_path: Path, dim: int | None = None):
         # writes (new LanceDB versions) are immediately visible.
         return db, db.open_table(table_name)
 
-def get_chunk_vector(db_path: Path, chunk_id: str, dim: int | None = None) -> list[float] | None:
+def get_chunk_vector(db_path: Path, chunk_id: str, dim: int | None = None,
+                     text_hash: str | None = None) -> list[float] | None:
+    """The stored vector of a chunk row.
+
+    With `text_hash`, the row's text must still hash to it. Chunk ids are
+    positional (`<doc>_c_0005`), so after a document is replaced the id a
+    cache entry remembers can hold another passage; reusing that row's vector
+    would give the cached text a wrong embedding without any error.
+    """
     try:
         if dim is None:
             dim = _DEFAULT_PROVIDER.get_dimension()
         _, table = _get_table(db_path, dim)
-        rows = table.search().where(f"chunk_id = '{chunk_id}'").limit(1).to_list()
+        safe = str(chunk_id).replace("'", "''")
+        rows = table.search().where(f"chunk_id = '{safe}'").limit(1).to_list()
         if rows:
+            if text_hash is not None:
+                import hashlib
+                text = rows[0].get("text") or ""
+                if hashlib.sha256(text.encode("utf-8")).hexdigest() != text_hash:
+                    return None
             return rows[0]["vector"]
     except Exception:
         pass

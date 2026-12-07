@@ -207,20 +207,63 @@ class WatcherSerializationTests(unittest.TestCase):
 
         self.assertFalse(thread.is_alive())
 
-    def test_shutdown_drains_deferred_primary_and_overflow(self):
+    def test_shutdown_leaves_deferred_work_to_the_reconcile_scan(self):
+        # Draining every deferred PDF on stop took hours (up to 4 h a file);
+        # the reconcile scan at the next start finds what was left.
         from watcher.queue import IndexTask, Priority
-        queue = main.CoalescingIndexQueue(maxsize=1, enqueue_timeout=0)
+        queue = main.CoalescingIndexQueue(maxsize=2, enqueue_timeout=0)
         queue.push(IndexTask(priority=Priority.DEFERRED, path=Path("first.pdf"), action="index"))
         queue.push(IndexTask(priority=Priority.DEFERRED, path=Path("second.pdf"), action="index"))
-        seen = []
-        worker = main.SequentialWatcherWorker(queue, run_indexer=lambda path: seen.append(path.name))
+        # Overflow under pressure must not hand deferred work to a stopping worker.
+        queue.push(IndexTask(priority=Priority.DEFERRED, path=Path("third.pdf"), action="index"))
+        queue._pressure = True
+        queue.push(IndexTask(priority=Priority.IMMEDIATE, path=Path("gone.pdf"), action="delete"))
+        seen, deleted = [], []
+        worker = main.SequentialWatcherWorker(
+            queue, run_indexer=lambda path: seen.append(path.name),
+            delete_path=lambda path: deleted.append(path.name))
         stop = threading.Event()
         stop.set()
 
         worker.run(stop)
 
-        self.assertEqual(["first.pdf", "second.pdf"], seen)
-        self.assertEqual(0, queue.size())
+        self.assertEqual([], seen)
+        self.assertEqual(["gone.pdf"], deleted)
+
+    def test_deferred_work_runs_in_the_night_window_only(self):
+        from datetime import datetime
+        from watcher.queue import IndexTask, Priority
+        queue = main.CoalescingIndexQueue()
+        queue.push(IndexTask(priority=Priority.DEFERRED, path=Path("big.pdf"), action="index"))
+        seen = []
+        day = main.SequentialWatcherWorker(queue, run_indexer=lambda p: seen.append(p.name),
+                                           window=(1, 7), now=lambda: datetime(2026, 12, 7, 14))
+        self.assertFalse(day.run_once(timeout=0, drain_deferred=False))
+        night = main.SequentialWatcherWorker(queue, run_indexer=lambda p: seen.append(p.name),
+                                             window=(1, 7), now=lambda: datetime(2026, 12, 8, 3))
+        self.assertTrue(night.run_once(timeout=0, drain_deferred=True))
+        self.assertEqual(["big.pdf"], seen)
+
+    def test_night_runs_get_the_gpu_environment(self):
+        from watcher.queue import IndexTask, Priority
+        queue = main.CoalescingIndexQueue()
+        queue.push(IndexTask(priority=Priority.DEFERRED, path=Path("big.pdf"), action="index"))
+        calls = []
+        night = Mock()
+        night.env.return_value = {"FLYING_RAG_EMBED_URL": "http://127.0.0.1:18097/v1/embeddings"}
+        worker = main.SequentialWatcherWorker(
+            queue, run_indexer=lambda path, env=None: calls.append((path.name, env)), night=night)
+        worker.run_once(timeout=0, drain_deferred=True)
+        self.assertEqual("http://127.0.0.1:18097/v1/embeddings",
+                         calls[0][1]["FLYING_RAG_EMBED_URL"])
+
+    def test_night_window_parsing(self):
+        self.assertEqual((1, 7), main.night_window({}))
+        self.assertEqual((22, 6), main.night_window({"indexing": {"night_window": "22:00-06:00"}}))
+        self.assertTrue(main.in_window(23, (22, 6)))
+        self.assertTrue(main.in_window(3, (22, 6)))
+        self.assertFalse(main.in_window(12, (22, 6)))
+        self.assertEqual((1, 7), main.night_window({"indexing": {"night_window": "nonsense"}}))
 
     def test_shutdown_waits_for_active_indexer_before_returning(self):
         queue = main.CoalescingIndexQueue()

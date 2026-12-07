@@ -306,7 +306,13 @@ def serve_persistent(
                 on_call_tool=on_call_tool,
                 get_tool_input_schema=input_schemas.get,
             )
-            return app.streamable_http_app(host=host, json_response=True, transport_security=sec_policy)
+            # Stateless: no MCP session to lose. A stateful session ended with
+            # every P2 restart and after 30 idle minutes (MCP 2.3
+            # session_idle_timeout), and the clients' bridges then got
+            # "Session not found" until each application was restarted.
+            # The tools keep no per-session state; roles come per request.
+            return app.streamable_http_app(host=host, json_response=True, stateless_http=True,
+                                           transport_security=sec_policy)
         else:
             app = Server("flying-rag")
 
@@ -354,6 +360,7 @@ def serve_persistent(
         return {
             "status": "stopping" if admission.shutting_down else "ok",
             "mode": sdk_mode,
+            "sessions": "stateless" if sdk_mode == "P2" else "stateful",
             "runtime": runtime,
             "max_active": max_active,
             "max_queue": max_queue,

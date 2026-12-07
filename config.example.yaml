@@ -35,7 +35,7 @@ indexing:
   night_window: "01:00-07:00"
 
 # Ночью отложенные документы эмбеддятся на iGPU отдельным Vulkan llama-server
-# с той же моделью, если GPU свободен: в Lemonade нет загруженной LLM и нет
+# с той же моделью, если GPU свободен: в Lemonade нет модели на GPU-бэкенде и нет
 # чужого GPU-сервера llama.cpp. Перед работой векторы сверяются с CPU
 # (min_parity). Замер на Radeon 890M: CPU 1,5 текста/с, Vulkan 6,5 текста/с.
 # См. watcher/night_gpu.py.

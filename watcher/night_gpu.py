@@ -17,8 +17,9 @@ Qwen3-Embedding-0.6B-Q8_0.gguf, 128 реальных фрагментов, па�
 
 Видеокарту делит модель ЛЕС 35B на Vulkan; вместе с другим GPU-процессом
 она падала с ErrorOutOfDeviceMemory. Поэтому GPU берётся только когда в
-Lemonade не загружено ни одной LLM и нет чужого GPU-сервера llama.cpp, и
-отпускается, как только это меняется. Перед работой векторы GPU сверяются с
+Lemonade нет модели на GPU-бэкенде и нет чужого GPU-сервера llama.cpp, и
+отпускается перед следующим файлом, как только это меняется. Модели на CPU
+и NPU (эмбеддер, FLM для правил и HyDE) видеокарту не занимают. Перед работой векторы GPU сверяются с
 CPU на контрольных текстах; расхождение — работа идёт на CPU.
 """
 from __future__ import annotations
@@ -118,9 +119,9 @@ class NightGpuEmbedder:
         for model in health.get("all_models_loaded", []) or []:
             backend = str((model.get("recipe_options") or {}).get("llamacpp_backend", "")).lower()
             device = str(model.get("device", "")).lower()
-            if model.get("type") == "llm":
-                return f"LLM {model.get('model_name')} is loaded"
-            if backend in _GPU_BACKENDS or (device and device != "cpu"):
+            # CPU and NPU models (the CPU embedder, FLM rules/HyDE models on
+            # the NPU) leave the iGPU free; anything on a GPU backend does not.
+            if backend in _GPU_BACKENDS or device not in ("", "cpu", "npu"):
                 return f"{model.get('model_name')} runs on {backend or device}"
         own = self._proc.pid if self._proc is not None else None
         try:

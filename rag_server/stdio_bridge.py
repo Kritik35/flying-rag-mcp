@@ -72,6 +72,12 @@ class BoundedLoopbackBridge:
 
         self.session_id: str | None = None
         self.protocol_version: str | None = None
+        # The client's own initialize, replayed when the server no longer
+        # knows our session (P2 restarted). Without it every client stayed
+        # broken after a restart until the application itself was restarted.
+        self._init_msg: dict | None = None
+        self._reinit_lock = threading.Lock()
+        self._reinit_seq = 0
         self._out_lock = threading.Lock()
         self._sess_lock = threading.Lock()
         self._state_lock = threading.Lock()
@@ -205,9 +211,44 @@ class BoundedLoopbackBridge:
         except Exception:
             pass
 
+    @staticmethod
+    def _session_lost(status: int, payload) -> bool:
+        if status != 404 or not isinstance(payload, dict):
+            return False
+        err = payload.get("error")
+        return isinstance(err, dict) and "session" in str(err.get("message", "")).lower()
+
+    def _reinitialize(self, failed_sid: str | None) -> bool:
+        """Open a new upstream session with the client's initialize.
+
+        Safe to follow with one retry: the server rejected the request at the
+        session lookup, before any tool ran.
+        """
+        with self._reinit_lock:
+            with self._sess_lock:
+                if self.session_id and self.session_id != failed_sid:
+                    return True  # another request already reconnected
+                if self._init_msg is None:
+                    return False
+                self.session_id = None
+                self._reinit_seq += 1
+                init = dict(self._init_msg, id=f"bridge-reinit-{self._reinit_seq}")
+            status, payload = self._post_jsonrpc(init)
+            if status >= 400 or not isinstance(payload, dict) or "result" not in payload:
+                return False
+            self._post_jsonrpc({"jsonrpc": "2.0", "method": "notifications/initialized"})
+            print("[bridge] upstream session renewed after server restart", file=sys.stderr, flush=True)
+            return True
+
     def _process_request(self, msg: dict, req_id, is_notification: bool, counted_admitted: bool) -> None:
         try:
+            with self._sess_lock:
+                sent_sid = self.session_id
             status, payload = self._post_jsonrpc(msg, req_id=req_id)
+            if (msg.get("method") not in ("initialize", "notifications/initialized")
+                    and self._session_lost(status, payload)
+                    and self._reinitialize(sent_sid)):
+                status, payload = self._post_jsonrpc(msg, req_id=req_id)
         except Exception as exc:
             if is_notification:
                 return
@@ -298,6 +339,9 @@ class BoundedLoopbackBridge:
                     continue
 
                 if method in ("initialize", "notifications/initialized"):
+                    if method == "initialize":
+                        with self._sess_lock:
+                            self._init_msg = dict(msg)
                     self._process_request(msg, req_id, is_notification, False)
                     continue
 

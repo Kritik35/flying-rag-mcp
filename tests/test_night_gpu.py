@@ -58,11 +58,17 @@ class NightGpuTests(unittest.TestCase):
         emb._lemonade_health = lambda: {"all_models_loaded": loaded}
         return emb, started
 
-    def test_a_loaded_llm_keeps_the_gpu_for_les(self):
+    def test_a_model_on_the_gpu_keeps_the_gpu_for_les(self):
         emb, started = self._embedder([CPU_EMBEDDER, LES_35B])
         self.assertIsNone(emb.ensure())
-        self.assertIn("LLM", emb.last_reason)
+        self.assertIn("vulkan", emb.last_reason)
         self.assertEqual(started, [])
+
+    def test_npu_and_cpu_models_leave_the_gpu_free(self):
+        flm = {"model_name": "qwen3.5-9b-FLM", "type": "llm", "device": "npu",
+               "recipe": "flm", "recipe_options": {}}
+        emb, _ = self._embedder([CPU_EMBEDDER, flm])
+        self.assertEqual(emb.gpu_busy_reason(), "")
 
     def test_a_foreign_gpu_llama_server_keeps_the_gpu(self):
         other = {"pid": 77, "name": "llama-server.exe",

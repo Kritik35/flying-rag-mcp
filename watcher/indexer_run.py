@@ -96,7 +96,7 @@ def watch(process, *, stall_seconds: float, hard_timeout: float,
           kill_tree: Optional[Callable] = None,
           now: Optional[Callable[[], float]] = None,
           sleep: Optional[Callable[[float], None]] = None,
-          abort=None) -> int:
+          abort=None, output_size: Optional[Callable[[], int]] = None) -> int:
     """Дождаться процесса; убить при зависании или превышении предела.
 
     Зависимости разрешаются при вызове, а не при определении функции: иначе
@@ -110,6 +110,10 @@ def watch(process, *, stall_seconds: float, hard_timeout: float,
     started = now()
     last_cpu = cpu_seconds(process)
     last_progress = started
+    # The embedding runs in another process (Lemonade or the GPU server): the
+    # indexer itself spends almost no CPU through 100+ batches and was killed
+    # as "stalled" while it worked. New output in its log is progress too.
+    last_size = output_size() if output_size else None
     while True:
         rc = process.poll()
         if rc is not None:
@@ -128,6 +132,11 @@ def watch(process, *, stall_seconds: float, hard_timeout: float,
         elif cpu - last_cpu > _PROGRESS_EPS:
             last_progress = t
         last_cpu = cpu if cpu is not None else last_cpu
+        if output_size is not None:
+            size = output_size()
+            if size is not None and last_size is not None and size > last_size:
+                last_progress = t
+            last_size = size if size is not None else last_size
         if t - last_progress >= stall_seconds:
             kill_tree(process)
             raise IndexerStalled(
@@ -172,7 +181,14 @@ def run_indexer(path: Path, *, log_path: Optional[Path] = None,
             env=env,
         )
         try:
-            rc = watch(process, stall_seconds=stall, hard_timeout=hard, abort=abort)
+            def _log_size():
+                try:
+                    return log_path.stat().st_size
+                except OSError:
+                    return None
+
+            rc = watch(process, stall_seconds=stall, hard_timeout=hard, abort=abort,
+                       output_size=_log_size)
         except (IndexerStalled, IndexerTimedOut, IndexerAborted) as exc:
             log.write(f"=== убит: {exc}\n")
             raise

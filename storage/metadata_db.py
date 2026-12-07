@@ -250,6 +250,23 @@ def commit_document(db_path: Path, source_path: str, *, file_name: str, format: 
         )
         _bump_corpus_generation(conn)
 
+def find_indexed_twin(db_path: Path, sha16: str, source_path: str) -> str | None:
+    """Another path whose indexed bytes are the same (sha256 prefix), still on disk.
+
+    The same PDF kept in two folders (ПД_PDF/_originals and РАЗДЕЛ N) was
+    indexed twice before and had to be cleaned up; a per-document limit in
+    retrieval then counts one document as two.
+    """
+    with _connect(db_path) as conn:
+        rows = conn.execute(
+            "SELECT source_path FROM files WHERE substr(sha256, 1, 16) = ? AND source_path <> ? "
+            "AND status LIKE 'indexed%'", (sha16[:16], source_path)).fetchall()
+    for (path,) in rows:
+        if path and Path(path).exists():
+            return path
+    return None
+
+
 def list_files(db_path: Path, folder_filter: str | None = None, dataset: str | None = None) -> list[dict]:
     with _connect(db_path) as conn:
         conn.row_factory = sqlite3.Row

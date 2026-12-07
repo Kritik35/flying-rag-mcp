@@ -1,6 +1,7 @@
 from __future__ import annotations
 from dataclasses import dataclass, field
 
+import os
 import sys
 import time
 import yaml
@@ -41,6 +42,10 @@ def get_batch_settings() -> BatchSettings:
     lemonade_cfg = cfg.get("lemonade", {})
     indexing_cfg = cfg.get("indexing", {})
     batch_size = int(lemonade_cfg.get("batch_size", BATCH_SIZE))
+    # The night GPU embedder (watcher.night_gpu) sets its own batch size.
+    override = os.environ.get("FLYING_RAG_EMBED_BATCH", "").strip()
+    if override.isdigit():
+        batch_size = int(override)
     cooldown_sec = float(indexing_cfg.get("batch_cooldown_sec", DEFAULT_BATCH_COOLDOWN_SEC))
     return BatchSettings(batch_size=max(1, batch_size), cooldown_sec=max(0.0, cooldown_sec))
 

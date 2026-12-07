@@ -118,6 +118,24 @@ class ReconcileTests(unittest.TestCase):
         self.assertEqual(plan.skipped_roots, [str(self.base / "missing-drive")])
         self.assertEqual(plan.to_delete, [])
 
+    def test_copies_in_service_folders_of_filed_documents_are_skipped(self):
+        # ПД_PDF/_originals keeps the sources of documents filed in РАЗДЕЛ N;
+        # indexing both made one document count as two.
+        self._file("РАЗДЕЛ 12/02-2021-011-ГТР.pdf")
+        self._file("_originals/02-2021-011-ГТР.pdf")
+        self._file("_originals/unique-source.pdf")
+        plan = self._plan()
+        self.assertEqual(sorted(str(p.relative_to(self.root)) for p in plan.to_index),
+                         sorted([str(Path("РАЗДЕЛ 12/02-2021-011-ГТР.pdf")),
+                                 str(Path("_originals/unique-source.pdf"))]))
+
+    def test_priority_roots_first_then_smaller_files(self):
+        self._file("НТД/big.pdf", "x" * 5000)
+        self._file("НТД/small.pdf", "x")
+        self._file("ПД/doc.pdf", "x" * 3000)
+        plan = self._plan(priority=["ПД"])
+        self.assertEqual([p.name for p in plan.to_index], ["doc.pdf", "small.pdf", "big.pdf"])
+
     def test_enqueue_uses_watcher_priorities(self):
         import main
         from watcher.queue import Priority

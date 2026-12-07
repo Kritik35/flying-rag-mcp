@@ -168,5 +168,25 @@ class CommitDocumentTests(unittest.TestCase):
         self.assertFalse(self.db.file_changed(self.meta, src, "sha1"))
 
 
+class DuplicateTwinTests(unittest.TestCase):
+    def test_an_indexed_twin_on_disk_is_found_and_a_vanished_one_is_not(self):
+        with tempfile.TemporaryDirectory() as td:
+            from storage import metadata_db as db
+            meta = Path(td) / "metadata.db"
+            db.init_db(meta)
+            original = Path(td) / "РАЗДЕЛ 12" / "a.pdf"
+            original.parent.mkdir()
+            original.write_bytes(b"pdf")
+            db.commit_document(meta, str(original), file_name="a.pdf", format="pdf",
+                               sha256="0123456789abcdef", created_at="", modified_at="",
+                               chunk_count=3, status="indexed", dataset="project",
+                               parents={}, cache_items=[])
+            copy = Path(td) / "_originals" / "a.pdf"
+            self.assertEqual(db.find_indexed_twin(meta, "0123456789abcdef", str(copy)), str(original))
+            self.assertIsNone(db.find_indexed_twin(meta, "0123456789abcdef", str(original)))
+            original.unlink()
+            self.assertIsNone(db.find_indexed_twin(meta, "0123456789abcdef", str(copy)))
+
+
 if __name__ == "__main__":
     unittest.main()

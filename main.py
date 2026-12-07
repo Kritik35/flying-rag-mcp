@@ -266,12 +266,17 @@ class SequentialWatcherWorker:
         every large PDF, at up to four hours each. What is left is found again
         by the reconcile scan at the next start (watcher.reconcile).
         """
+        awake = False
         try:
             while True:
                 stopping = stop_event.is_set()
                 night = (not stopping) and in_window(self._now().hour, self._window)
                 if not night and self._night is not None:
                     self._night.stop()
+                busy = night and self._queue.size() > 0
+                if busy != awake:
+                    _keep_awake(busy)
+                    awake = busy
                 processed = self.run_once(timeout=0.5, drain_deferred=night,
                                           stopping=stopping)
                 if stopping and not processed and not self._queue.has_immediate():
@@ -279,8 +284,28 @@ class SequentialWatcherWorker:
                 if not processed and not stopping:
                     stop_event.wait(0.2)
         finally:
+            if awake:
+                _keep_awake(False)
             if self._night is not None:
                 self._night.stop()
+
+
+def _keep_awake(on: bool) -> None:
+    """Hold off idle sleep while night indexing has work (Windows only).
+
+    A sleeping laptop stops the indexer mid-file. This does not wake a machine
+    that is already asleep; it keeps an awake one from dozing off.
+    """
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        ES_CONTINUOUS, ES_SYSTEM_REQUIRED = 0x80000000, 0x00000001
+        flags = ES_CONTINUOUS | (ES_SYSTEM_REQUIRED if on else 0)
+        ctypes.windll.kernel32.SetThreadExecutionState(flags)
+        _log(f"[watcher] {'holding off' if on else 'allowing'} idle sleep")
+    except Exception:
+        pass
 
 
 def _log(msg: str) -> None:
@@ -454,8 +479,10 @@ def _reconcile_once(cfg: dict, index_queue) -> None:
     from config_loader import data_dir, resolve
     from watcher import reconcile
 
+    priority = ((cfg.get("indexing") or {}).get("reconcile_priority") or [])
     plan = reconcile.plan(cfg.get("watched_folders", []),
-                          resolve(cfg["storage"]["metadata_db"]), data_dir=data_dir())
+                          resolve(cfg["storage"]["metadata_db"]), data_dir=data_dir(),
+                          priority=[str(p) for p in priority])
     _log(f"[watcher] reconcile: {plan.summary()}")
     reconcile.enqueue(plan, index_queue)
 

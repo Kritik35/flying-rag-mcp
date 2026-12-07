@@ -127,3 +127,74 @@ class LaunchTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EmbeddingElsewhereTests(unittest.TestCase):
+    """The embedding runs in Lemonade or the GPU server, not in the indexer.
+
+    Through 115 batches the indexer itself spent almost no CPU and was killed
+    as stalled on 2026-12-06 while it worked. New log output is progress.
+    """
+
+    def test_growing_output_keeps_a_cpu_idle_indexer_alive(self):
+        proc = FakeProcess(exits_at=3000, returncode=0)
+        clock = FakeClock()
+        proc.clock = clock
+        killed = []
+        rc = watch(proc, cpu_seconds=lambda p: 1.0, kill_tree=killed.append,
+                   now=clock.now, sleep=clock.sleep, poll_seconds=5,
+                   stall_seconds=600, hard_timeout=10_000,
+                   output_size=lambda: int(clock.now()))   # a line per second
+        self.assertEqual(rc, 0)
+        self.assertEqual(killed, [])
+
+    def test_no_cpu_and_no_output_is_still_a_stall(self):
+        proc = FakeProcess(exits_at=None)
+        clock = FakeClock()
+        proc.clock = clock
+        with self.assertRaises(IndexerStalled):
+            watch(proc, cpu_seconds=lambda p: 1.0, kill_tree=lambda p: None,
+                  now=clock.now, sleep=clock.sleep, poll_seconds=5,
+                  stall_seconds=600, hard_timeout=10_000, output_size=lambda: 42)
+
+    def test_abort_kills_at_once(self):
+        import threading
+        from watcher.indexer_run import IndexerAborted
+        proc = FakeProcess(exits_at=None)
+        clock = FakeClock()
+        proc.clock = clock
+        abort = threading.Event()
+        abort.set()
+        killed = []
+        with self.assertRaises(IndexerAborted):
+            watch(proc, cpu_seconds=lambda p: 1.0, kill_tree=killed.append,
+                  now=clock.now, sleep=clock.sleep, poll_seconds=5,
+                  stall_seconds=600, hard_timeout=10_000, abort=abort)
+        self.assertEqual(killed, [proc])
+
+
+class NightProfileTests(unittest.TestCase):
+    def test_night_profile_relaxes_pauses_and_batch_size_follows_env(self):
+        import os
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from embedder.thermal import ThermalController
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "config.yaml"
+            cfg.write_text("indexing:\n  batch_cooldown_sec: 1.0\n  thermal_control:\n"
+                           "    enabled: true\n    target_temp_low: 60\n    target_temp_high: 75\n"
+                           "    cooldown_min: 0.8\n    cooldown_max: 6.0\n"
+                           "lemonade:\n  batch_size: 6\n", encoding="utf-8")
+            day = ThermalController(cfg)
+            self.assertEqual((day.target_temp_high, day.cooldown_max, day.emergency_temp),
+                             (75.0, 6.0, 80.0))
+            with patch.dict(os.environ, {"FLYING_RAG_THERMAL_PROFILE": "night",
+                                         "FLYING_RAG_EMBED_BATCH": "8",
+                                         "FLYING_RAG_CONFIG": str(cfg)}):
+                night = ThermalController(cfg)
+                from embedder.batcher import get_batch_settings
+                self.assertEqual(get_batch_settings().batch_size, 8)
+            self.assertEqual((night.target_temp_low, night.cooldown_max, night.emergency_temp,
+                              night.default_cooldown), (78.0, 2.0, 92.0, 0.0))

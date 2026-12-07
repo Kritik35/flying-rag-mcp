@@ -129,6 +129,29 @@ def prepare_chunks_for_upsert(
 prepare_chunks_for_upsert.chunk_hash = _chunk_hash
 
 
+def _record_without_vectors(lance_path: Path, meta_path: Path, fp: Path, sha: str,
+                            status: str, dataset: str) -> None:
+    """Record a file that is not searched (a duplicate, an empty scan).
+
+    Any rows of an earlier version are removed in the same way a document is
+    replaced, so search never keeps a stale copy of it.
+    """
+    from datetime import datetime, timezone
+    from storage.metadata_db import commit_document, mark_reindexing
+    from storage.vector_store import replace_document
+    from storage.write_lock import writer_lock
+
+    stat = fp.stat()
+    iso = lambda ts: datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
+    doc_id = hashlib.sha256(str(fp).encode()).hexdigest()[:8]
+    with writer_lock(lance_path, owner=f"indexer {fp.name}"):
+        mark_reindexing(meta_path, str(fp))
+        replace_document(lance_path, doc_id, [], [])
+        commit_document(meta_path, str(fp), file_name=fp.name, format=fp.suffix.lstrip(".").lower(),
+                        sha256=sha, created_at=iso(stat.st_ctime), modified_at=iso(stat.st_mtime),
+                        chunk_count=0, status=status, dataset=dataset, parents={}, cache_items=[])
+
+
 def main() -> None:
     configure_process_io()
     args = parse_indexer_args()
@@ -153,7 +176,7 @@ def main() -> None:
     from storage.vector_store import get_chunk_vector
     from storage.metadata_db import (
         init_db, file_changed, update_indexing_progress, get_cached_chunk,
-        mark_reindexing, commit_document,
+        mark_reindexing, commit_document, find_indexed_twin,
     )
     from storage.vector_store import replace_document
     from storage.write_lock import writer_lock
@@ -247,8 +270,21 @@ def main() -> None:
                 update_indexing_progress(meta_path, str(target), len(files), i, "indexing", fp.name)
                 continue
 
+            twin = None if args.force else find_indexed_twin(meta_path, sha, str(fp))
+            if twin:
+                # Same bytes already indexed under another path: one document,
+                # one entry. Recorded, so the reconcile scan does not queue it
+                # again every night.
+                _record_without_vectors(lance_path, meta_path, fp, sha, "duplicate",
+                                        detect_dataset(fp))
+                skipped += 1
+                log(f"[indexer] [{i}/{len(files)}] skip duplicate of {Path(twin).name[:40]}: {fp.name[:50]}")
+                update_indexing_progress(meta_path, str(target), len(files), i, "indexing", fp.name)
+                continue
+
             doc = parser(fp)
             if not doc or not doc.text.strip():
+                _record_without_vectors(lance_path, meta_path, fp, sha, "empty", detect_dataset(fp))
                 log(f"[indexer] [{i}/{len(files)}] skip empty: {fp.name[:50]}")
                 update_indexing_progress(meta_path, str(target), len(files), i, "indexing", fp.name)
                 continue

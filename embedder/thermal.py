@@ -1,4 +1,5 @@
 from __future__ import annotations
+import os
 import sys
 import time
 import urllib.request
@@ -16,8 +17,23 @@ class ThermalController:
     _cached_temp_time: float = 0.0
     _lhm_available: bool = False
 
+    # Night GPU profile (watcher.night_gpu sets FLYING_RAG_THERMAL_PROFILE=night):
+    # the embedding runs on the iGPU while the machine is otherwise idle, and
+    # a 5-6 s pause after every 6-chunk batch at 73-76 °C left most of the
+    # night asleep. Overridable as indexing.thermal_control.night.
+    NIGHT_DEFAULTS = {"target_temp_low": 78.0, "target_temp_high": 88.0,
+                      "cooldown_min": 0.0, "cooldown_max": 2.0,
+                      "emergency_temp": 92.0, "batch_cooldown_sec": 0.0}
+
     def __init__(self, config_path: Path | None = None) -> None:
-        self.config_path = config_path or (ROOT / "config.yaml")
+        if config_path is None:
+            try:
+                from config_loader import config_path as _active_config
+                config_path = _active_config()
+            except Exception:
+                config_path = ROOT / "config.yaml"
+        self.config_path = config_path
+        self.emergency_temp = 80.0
         self.enabled = True
         self.target_temp_low = 65.0
         self.target_temp_high = 80.0
@@ -59,6 +75,16 @@ class ThermalController:
                 self.target_cpu_high = float(tc.get("target_cpu_high", 85.0))
                 self.cooldown_min = float(tc.get("cooldown_min", 0.1))
                 self.cooldown_max = float(tc.get("cooldown_max", 5.0))
+                self.emergency_temp = float(tc.get("emergency_temp", 80.0))
+            if os.environ.get("FLYING_RAG_THERMAL_PROFILE", "").strip().lower() == "night":
+                night = dict(self.NIGHT_DEFAULTS)
+                night.update((tc or {}).get("night") or {})
+                self.target_temp_low = float(night["target_temp_low"])
+                self.target_temp_high = float(night["target_temp_high"])
+                self.cooldown_min = float(night["cooldown_min"])
+                self.cooldown_max = float(night["cooldown_max"])
+                self.emergency_temp = float(night["emergency_temp"])
+                self.default_cooldown = float(night["batch_cooldown_sec"])
         except Exception as e:
             print(f"[ThermalController] Error loading config: {e}", file=sys.stderr)
 
@@ -194,9 +220,9 @@ class ThermalController:
 
         if temp is not None:
             # Emergency thermal brake: if temperature hits or exceeds 80°C, pause execution
-            if temp >= 80.0:
+            if temp >= self.emergency_temp:
                 emergency_pause = 8.0
-                print(f"[ThermalController] WARNING: CPU Temp {temp:.1f}°C >= 80°C! Pausing {emergency_pause}s for cooling...", file=sys.stderr)
+                print(f"[ThermalController] WARNING: CPU Temp {temp:.1f}°C >= {self.emergency_temp:.0f}°C! Pausing {emergency_pause}s for cooling...", file=sys.stderr)
                 time.sleep(emergency_pause)
                 ThermalController._cached_temp = None  # Force re-read on next check
 

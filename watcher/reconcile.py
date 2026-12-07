@@ -131,8 +131,26 @@ def _walk(root: Path) -> Iterable[Path]:
             yield Path(dirpath) / name
 
 
+def _order(paths: list[Path], priority: list[str]) -> list[Path]:
+    """Priority substrings first (in their order), then smaller files first:
+    more documents become searchable per night."""
+    marks = [m.casefold() for m in priority or []]
+
+    def key(path: Path):
+        text = str(path).casefold()
+        rank = next((i for i, m in enumerate(marks) if m in text), len(marks))
+        try:
+            size = path.stat().st_size
+        except OSError:
+            size = 0
+        return rank, size
+
+    return sorted(paths, key=key)
+
+
 def plan(roots: Iterable[str | Path], meta_path: Path, *, data_dir: Path | None = None,
-         max_delete_share: float = DEFAULT_MAX_DELETE_SHARE) -> ReconcilePlan:
+         max_delete_share: float = DEFAULT_MAX_DELETE_SHARE,
+         priority: list[str] | None = None) -> ReconcilePlan:
     result = ReconcilePlan()
     indexed = _indexed(meta_path)
     excluded = dedup_exclusions(data_dir) if data_dir else set()
@@ -144,12 +162,17 @@ def plan(roots: Iterable[str | Path], meta_path: Path, *, data_dir: Path | None 
             continue
         root_key = _norm(root)
         on_disk: set[str] = set()
-        for path in _walk(root):
-            if not is_document(path):
-                continue
+        documents = [p for p in _walk(root) if is_document(p)]
+        # Names outside service folders (a leading "_", like ПД_PDF/_originals):
+        # a copy kept there of a document filed elsewhere is the same document.
+        filed_names = {p.name.casefold() for p in documents
+                       if not any(part.startswith("_") for part in p.relative_to(root).parts[:-1])}
+        for path in documents:
             key = _norm(path)
             on_disk.add(key)
-            if key in excluded or is_pdf_twin(path):
+            in_service_dir = any(part.startswith("_") for part in path.relative_to(root).parts[:-1])
+            if (key in excluded or is_pdf_twin(path)
+                    or (in_service_dir and path.name.casefold() in filed_names)):
                 result.excluded += 1
                 continue
             rec = indexed.get(key)
@@ -176,6 +199,7 @@ def plan(roots: Iterable[str | Path], meta_path: Path, *, data_dir: Path | None 
             result.held_deletes[str(root)] = len(gone)
             continue
         result.to_delete.extend(gone)
+    result.to_index = _order(result.to_index, priority or [])
     return result
 
 

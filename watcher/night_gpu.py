@@ -39,6 +39,7 @@ DEFAULT_PORT = 18097
 DEFAULT_ARGS = ["--parallel", "1", "--ctx-size", "8192", "--batch-size", "2048",
                 "--ubatch-size", "2048", "-ngl", "99"]
 DEFAULT_MIN_PARITY = 0.999
+DEFAULT_BATCH = 8   # fastest measured with --parallel 1 (8.6 texts/s against 6.5 at 32)
 # After a failed start or parity check, stay on CPU this long before trying
 # again: otherwise every file of the night would start and probe a server.
 RETRY_AFTER_SECONDS = 3600.0
@@ -252,7 +253,10 @@ class NightGpuEmbedder:
         """Environment for an indexer run: the GPU URL when one is ready."""
         url = self.ensure()
         env = dict(os.environ)
-        env.pop(ENV_URL, None)
+        for key in (ENV_URL, "FLYING_RAG_EMBED_BATCH", "FLYING_RAG_THERMAL_PROFILE"):
+            env.pop(key, None)
         if url:
             env[ENV_URL] = url
+            env["FLYING_RAG_EMBED_BATCH"] = str(int(self.cfg.get("batch_size", DEFAULT_BATCH)))
+            env["FLYING_RAG_THERMAL_PROFILE"] = "night"
         return env

@@ -75,6 +75,18 @@ class ReconcileTests(unittest.TestCase):
                          ["changed.xlsx", "half.pdf", "new.pdf"])
         self.assertEqual(plan.to_delete, [])
 
+    def test_an_interrupted_commit_of_any_format_is_redone(self):
+        # Power loss on 2026-12-07 left a .dwg marked `reindexing`; .dwg is
+        # not in the scan's document list, so it was never picked up again.
+        drawing = self._file("plan.dwg")
+        self._record(drawing, status="reindexing")
+        done = self._file("other.dwg")
+        self._record(done)
+
+        plan = self._plan()
+
+        self.assertEqual([p.name for p in plan.to_index], ["plan.dwg"])
+
     def test_pdf_twins_and_dedup_drops_are_not_requeued(self):
         self._file("СП 60.docx")
         self._record(self.root / "СП 60.docx")

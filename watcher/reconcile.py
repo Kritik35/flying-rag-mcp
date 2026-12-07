@@ -189,6 +189,12 @@ def plan(roots: Iterable[str | Path], meta_path: Path, *, data_dir: Path | None 
 
         under_root = [rec for key, rec in indexed.items()
                       if key.startswith(root_key + os.sep)]
+        # A commit cut short (power loss, a killed indexer) leaves the file
+        # marked `reindexing` whatever its format, .dwg included: redo it.
+        for rec in under_root:
+            if (rec["status"] in _INCOMPLETE and _norm(rec["path"]) not in on_disk
+                    and Path(rec["path"]).exists()):
+                result.to_index.append(Path(rec["path"]))
         gone = [Path(rec["path"]) for rec in under_root
                 if _norm(rec["path"]) not in on_disk and not Path(rec["path"]).exists()]
         if not gone:

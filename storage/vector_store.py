@@ -433,12 +433,8 @@ def search(
     def _build_where() -> str | None:
         parts = []
         if folder_filter:
-            safe = folder_filter.replace("'", "''")
-            if ((":\\" in folder_filter or ":/" in folder_filter or folder_filter.startswith(("\\", "/")))
-                and any(folder_filter.lower().endswith(ext) for ext in [".pdf", ".docx", ".doc", ".xlsx", ".xls", ".txt", ".dwg"])):
-                parts.append(f"source_path = '{safe}'")
-            else:
-                parts.append(f"source_path LIKE '%{safe}%'")
+            from storage.path_filter import lance_where
+            parts.append(lance_where(folder_filter))
         if dataset:
             safe_ds = dataset.replace("'", "''")
             _path_patterns = {

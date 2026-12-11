@@ -108,6 +108,9 @@ def _encoding():
         try:
             import tiktoken
 
+            from chunker.vocab import use_bundled_vocab
+
+            use_bundled_vocab()
             _ENCODING = tiktoken.get_encoding("cl100k_base")
         except Exception as e:
             logger.warning(

@@ -41,6 +41,35 @@ def _read_tail(path: Path, max_chars: int = 20000) -> str:
     return text[-max_chars:]
 
 
+_SKIPPED_MARK = "[indexer] SKIPPED_FILE "
+SKIPPED_FILES_LIMIT = 200
+
+
+def _skipped_files(job: dict) -> list[dict]:
+    """Files a reindex job could not read, with the reason, from its logs."""
+    log_value = job.get("log_path")
+    if not log_value:
+        return []
+    log_path = Path(log_value)
+    out: list[dict] = []
+    for path in (log_path, log_path.with_name(log_path.stem + ".err" + log_path.suffix)):
+        try:
+            with path.open("r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    at = line.find(_SKIPPED_MARK)
+                    if at < 0:
+                        continue
+                    try:
+                        item = json.loads(line[at + len(_SKIPPED_MARK):])
+                    except ValueError:
+                        continue
+                    if isinstance(item, dict) and len(out) < SKIPPED_FILES_LIMIT:
+                        out.append({k: item.get(k) for k in ("file", "status", "reason")})
+        except OSError:
+            continue
+    return out
+
+
 def _infer_finished_reindex_status(job: dict) -> tuple[str | None, str | None]:
     log_value = job.get("log_path")
     if not log_value:
@@ -1138,7 +1167,9 @@ def reindex_path(path: str, force: bool = False, use_cache: bool = True) -> dict
     env["no_proxy"] = "*"
     env["PYTHONIOENCODING"] = "utf-8"
 
-    CREATE_NO_WINDOW = 0x08000000
+    # Windows only: no console window for the child. On other systems
+    # Popen refuses any creationflags other than 0.
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     stdout_handle = log_path.open("w", encoding="utf-8", errors="replace")
     stderr_handle = err_path.open("w", encoding="utf-8", errors="replace")
     try:
@@ -1147,7 +1178,7 @@ def reindex_path(path: str, force: bool = False, use_cache: bool = True) -> dict
             stdin=subprocess.DEVNULL,  # never the server's JSON-RPC channel
             stderr=stderr_handle,
             stdout=stdout_handle,
-            creationflags=CREATE_NO_WINDOW,
+            creationflags=creationflags,
             cwd=str(ROOT),
             env=env,
         )
@@ -1185,12 +1216,18 @@ def reindex_status(job_id: str | None = None, limit: int = 20) -> dict:
         update_reindex_job(meta_path, job["job_id"], status, error=detail)
         return get_reindex_job(meta_path, job["job_id"])
 
+    def with_skipped(job: dict | None) -> dict | None:
+        if job:
+            job = dict(job)
+            job["skipped_files"] = _skipped_files(job)
+        return job
+
     try:
         if job_id:
             job = get_reindex_job(meta_path, job_id)
-            job = reconcile(job)
+            job = with_skipped(reconcile(job))
             return {"job": job} if job else {"error": f"Unknown job_id: {job_id}"}
-        jobs = [reconcile(job) for job in list_reindex_jobs(meta_path, limit=limit)]
+        jobs = [with_skipped(reconcile(job)) for job in list_reindex_jobs(meta_path, limit=limit)]
         return {"jobs": [job for job in jobs if job is not None]}
     except Exception as e:
         return {"error": str(e)}

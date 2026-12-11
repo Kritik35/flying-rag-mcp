@@ -279,4 +279,10 @@ async def run():
 
 
 if __name__ == "__main__":
+    from config_loader import ConfigError, load_config
+
+    try:
+        load_config()
+    except ConfigError as exc:
+        raise SystemExit(f"[startup] {exc}") from exc
     asyncio.run(run())

@@ -4,6 +4,7 @@ Incorporates self-healing hash caching, parent chunks, and rules extraction.
 """
 from __future__ import annotations
 import hashlib
+import json
 import sys
 import time
 import argparse
@@ -161,8 +162,12 @@ def main() -> None:
         log(f"[indexer] ERROR: path not found: {target}")
         sys.exit(1)
 
-    from config_loader import require_config
-    cfg = require_config()
+    from config_loader import ConfigError, require_config
+    try:
+        cfg = require_config()
+    except (ConfigError, FileNotFoundError) as exc:
+        log(f"[indexer] BLOCKED config: {exc}")
+        sys.exit(2)
 
     from config_loader import resolve
     lance_path = resolve(cfg["storage"]["lancedb_path"])
@@ -170,7 +175,7 @@ def main() -> None:
     meta_path.parent.mkdir(parents=True, exist_ok=True)
     lance_path.mkdir(parents=True, exist_ok=True)
 
-    from parsers.dispatcher import get_parser
+    from parsers.dispatcher import SkipFile, get_parser
     from chunker.semantic import chunk_document
     from embedder.batcher import embed_chunks
     from storage.vector_store import get_chunk_vector
@@ -254,6 +259,7 @@ def main() -> None:
     log(f"[indexer] target={target} files={len(files)}")
     update_indexing_progress(meta_path, str(target), len(files), 0, "indexing", "")
     total, skipped, errors = 0, 0, []
+    skipped_files: list[dict] = []
     t0 = time.time()
 
     for i, fp in enumerate(files, 1):
@@ -282,7 +288,22 @@ def main() -> None:
                 update_indexing_progress(meta_path, str(target), len(files), i, "indexing", fp.name)
                 continue
 
-            doc = parser(fp)
+            try:
+                doc = parser(fp)
+            except SkipFile as skip:
+                # A parser that cannot run (module missing, no converter) or a
+                # file it could not read: recorded with zero fragments and the
+                # reason, never indexed as an error message.
+                _record_without_vectors(lance_path, meta_path, fp, sha, skip.status,
+                                        detect_dataset(fp))
+                skipped += 1
+                skipped_files.append({"file": fp.name, "status": skip.status, "reason": skip.reason})
+                log(f"[indexer] [{i}/{len(files)}] SKIPPED {fp.name[:50]}: {skip.reason}")
+                log("[indexer] SKIPPED_FILE " + json.dumps(
+                    {"file": fp.name, "status": skip.status, "reason": skip.reason},
+                    ensure_ascii=False))
+                update_indexing_progress(meta_path, str(target), len(files), i, "indexing", fp.name)
+                continue
             if not doc or not doc.text.strip():
                 _record_without_vectors(lance_path, meta_path, fp, sha, "empty", detect_dataset(fp))
                 log(f"[indexer] [{i}/{len(files)}] skip empty: {fp.name[:50]}")
@@ -412,7 +433,8 @@ def main() -> None:
 
     update_indexing_progress(meta_path, str(target), len(files), len(files), "completed", "")
     duration = int(time.time() - t0)
-    log(f"[indexer] DONE chunks={total} skipped={skipped} errors={len(errors)} time={duration}s")
+    log(f"[indexer] DONE chunks={total} skipped={skipped} errors={len(errors)} time={duration}s "
+        f"unreadable={len(skipped_files)}")
 
 
 if __name__ == "__main__":

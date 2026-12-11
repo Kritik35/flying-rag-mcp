@@ -74,10 +74,33 @@ class LoadConfigTests(unittest.TestCase):
             with patch.dict(os.environ, {config_loader.CONFIG_ENV: str(missing)}):
                 self.assertEqual(config_loader.load_config(), {})
 
-    def test_broken_yaml_loads_as_empty_rather_than_raising(self):
+    def test_broken_yaml_stops_with_the_file_and_line(self):
+        # It used to load as {}, and every section silently fell back to its
+        # defaults. A broken config now stops the caller with a message.
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "broken.yaml"
-            path.write_text("storage: [unclosed\n", encoding="utf-8")
+            path.write_text("storage:\n  metadata_db: x.db\nlemonade: [unclosed\n", encoding="utf-8")
+            with patch.dict(os.environ, {config_loader.CONFIG_ENV: str(path)}):
+                with self.assertRaises(config_loader.ConfigError) as ctx:
+                    config_loader.load_config()
+                with self.assertRaises(config_loader.ConfigError):
+                    config_loader.require_config()
+        message = str(ctx.exception)
+        self.assertIn("broken.yaml", message)
+        self.assertIn("line 4", message)
+
+    def test_a_config_that_is_not_a_mapping_stops(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "list.yaml"
+            path.write_text("- storage\n- lemonade\n", encoding="utf-8")
+            with patch.dict(os.environ, {config_loader.CONFIG_ENV: str(path)}):
+                with self.assertRaises(config_loader.ConfigError):
+                    config_loader.load_config()
+
+    def test_an_empty_file_loads_as_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "empty.yaml"
+            path.write_text("", encoding="utf-8")
             with patch.dict(os.environ, {config_loader.CONFIG_ENV: str(path)}):
                 self.assertEqual(config_loader.load_config(), {})
 

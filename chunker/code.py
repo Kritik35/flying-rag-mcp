@@ -14,6 +14,9 @@ _ENC = None
 def _enc():
     global _ENC
     if _ENC is None:
+        from chunker.vocab import use_bundled_vocab
+
+        use_bundled_vocab()
         _ENC = tiktoken.get_encoding("cl100k_base")
     return _ENC
 

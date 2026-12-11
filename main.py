@@ -616,7 +616,11 @@ async def _run_mcp(cfg: dict):
 
 def main():
     import sys
-    cfg = _cfg()
+    from config_loader import ConfigError
+    try:
+        cfg = _cfg()
+    except (ConfigError, FileNotFoundError) as exc:
+        raise SystemExit(f"[startup] {exc}") from exc
 
     # Finish the read-only index check before accepting a request or starting a watcher.
     from embedder.client import _DEFAULT_PROVIDER

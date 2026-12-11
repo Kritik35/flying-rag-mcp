@@ -105,20 +105,52 @@ def log_dir() -> Path:
     return home() / "storage"
 
 
+class ConfigError(ValueError):
+    """config.yaml exists but cannot be used: it does not parse, or is not a mapping.
+
+    A broken config used to load as an empty dict, so every section fell back
+    to its defaults without a word: an extractor meant to be off came on, a
+    store path pointed somewhere else. Now it stops the caller, and the message
+    names the file and the place in it.
+    """
+
+
+def _read(path: Path) -> dict:
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = yaml.safe_load(f)
+    except yaml.YAMLError as e:
+        mark = getattr(e, "problem_mark", None)
+        where = f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""
+        problem = getattr(e, "problem", None) or str(e).splitlines()[0]
+        raise ConfigError(f"{path}: invalid YAML{where}: {problem}") from e
+    except UnicodeDecodeError as e:
+        raise ConfigError(f"{path}: not UTF-8 text ({e.reason})") from e
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ConfigError(f"{path}: the top level must be a mapping of sections, "
+                          f"got {type(data).__name__}")
+    return data
+
+
 def load_config() -> dict:
-    """Config as a dict; empty dict when absent or unreadable."""
+    """Config as a dict; empty dict when there is no config file.
+
+    Raises ConfigError when the file exists but cannot be used.
+    """
     path = config_path()
     if not path.exists():
         return {}
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            return yaml.safe_load(f) or {}
-    except Exception:
-        return {}
+    return _read(path)
 
 
 def require_config() -> dict:
-    """Config for callers that cannot run without one."""
+    """Config for callers that cannot run without one.
+
+    FileNotFoundError when it is missing, ConfigError when it is broken.
+    """
     path = config_path()
-    with open(path, "r", encoding="utf-8") as f:
-        return yaml.safe_load(f) or {}
+    if not path.exists():
+        raise FileNotFoundError(f"config not found: {path}")
+    return _read(path)

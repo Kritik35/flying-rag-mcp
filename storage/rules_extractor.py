@@ -20,13 +20,33 @@ def _provider_http_kwargs(url: str) -> dict:
     return {"http_client": httpx.Client(trust_env=False)}
 
 class StructuredRulesExtractor:
+    """Extracts compliance rules from normative text with an LLM.
+
+    Off unless config says otherwise. The indexer calls this for every
+    normative file, so an extractor that is on by default sends pieces of the
+    corpus to whatever endpoint it points at. A missing or empty
+    `rules_extraction` section, or a config.yaml that does not parse, now
+    means "off". An endpoint that is not on this machine (OpenRouter, Gemini)
+    also needs `allow_external: true`:
+
+        rules_extraction:
+          enabled: true
+          model_url: http://localhost:13305/api/v1   # local: no consent needed
+          allow_external: false                      # true for a remote endpoint
+    """
+
     def __init__(self):
         import os
-        import yaml
         from pathlib import Path
-        
-        # Default fallback settings with OpenRouter free models
-        self.enabled = True
+
+        from config_loader import home, load_config
+        from http_local import is_local
+
+        self.enabled = False
+        self.allow_external = False
+        self.blocked_reason = "disabled"
+        # Fallback models for an OpenRouter endpoint. They are only reached
+        # when rules_extraction is enabled and allow_external is true.
         self.model_url = "https://openrouter.ai/api/v1"
         self.models = [
             "nvidia/nemotron-3-ultra-550b-a55b:free",
@@ -42,37 +62,54 @@ class StructuredRulesExtractor:
         ]
         self.api_key = os.getenv("OPENROUTER_API_KEY")
         self.max_workers = 1
-        
-        # Try loading configuration
-        config_path = Path(__file__).parent.parent / "config.yaml"
-        if config_path.exists():
-            try:
-                with open(config_path, "r", encoding="utf-8") as f:
-                    cfg = yaml.safe_load(f) or {}
-                    re_cfg = cfg.get("rules_extraction", {})
-                    if re_cfg:
-                        self.enabled = bool(re_cfg.get("enabled", True))
-                        self.model_url = re_cfg.get("model_url", self.model_url)
-                        self.api_key = re_cfg.get("api_key", self.api_key)
-                        self.max_workers = int(re_cfg.get("max_workers", 1))
-                        
-                        # Load models list if available
-                        cfg_models = re_cfg.get("models")
-                        if cfg_models:
-                            if isinstance(cfg_models, list):
-                                self.models = cfg_models
-                            elif isinstance(cfg_models, str):
-                                self.models = [cfg_models]
-                        elif re_cfg.get("model_id"):
-                            self.models = [re_cfg.get("model_id")]
-            except Exception as e:
-                logger.error(f"[EXTRACTOR] Error loading config.yaml: {e}")
+
+        # config_loader finds the config the runtime uses (FLYING_RAG_CONFIG,
+        # FLYING_RAG_HOME), not a config.yaml that happens to sit beside the code.
+        try:
+            re_cfg = load_config().get("rules_extraction") or {}
+        except Exception as e:
+            logger.error(f"[EXTRACTOR] Config unreadable, rules extraction stays off: {e}")
+            re_cfg = {}
+        if not isinstance(re_cfg, dict):
+            re_cfg = {}
+
+        self.enabled = re_cfg.get("enabled") is True
+        self.allow_external = re_cfg.get("allow_external") is True
+        self.model_url = re_cfg.get("model_url", self.model_url)
+        self.api_key = re_cfg.get("api_key", self.api_key)
+        try:
+            self.max_workers = int(re_cfg.get("max_workers", 1))
+        except (TypeError, ValueError):
+            self.max_workers = 1
+        cfg_models = re_cfg.get("models")
+        if cfg_models:
+            if isinstance(cfg_models, list):
+                self.models = cfg_models
+            elif isinstance(cfg_models, str):
+                self.models = [cfg_models]
+        elif re_cfg.get("model_id"):
+            self.models = [re_cfg.get("model_id")]
+
+        self.external = not is_local(str(self.model_url or ""))
+        if not self.enabled:
+            self.blocked_reason = "disabled"
+        elif self.external and not self.allow_external:
+            logger.warning(
+                "[EXTRACTOR] rules_extraction points at %s, which is not on this "
+                "machine; set rules_extraction.allow_external: true to send "
+                "documents there. Rules extraction stays off.", self.model_url)
+            self.enabled = False
+            self.blocked_reason = "external_not_allowed"
+        else:
+            self.blocked_reason = ""
 
         self.model_id = self.models[0] if self.models else None
                 
         # Load from project-local .env if API key still missing
         if not self.api_key:
-            env_path = Path(__file__).parent.parent / ".env"
+            env_path = home() / ".env"
+            if not env_path.exists():
+                env_path = Path(__file__).parent.parent / ".env"
             if env_path.exists():
                 try:
                     with open(env_path, "r", encoding="utf-8") as f:
@@ -167,6 +204,12 @@ class StructuredRulesExtractor:
                 is_google_model = model.startswith("gemini-") or model.startswith("gemma-")
                 is_google_key = self.api_key and (self.api_key.startswith("AIzaSy") or self.api_key.startswith("AQ."))
                 use_native_gemini = is_google_model and is_google_key
+                if use_native_gemini and not self.allow_external:
+                    # The native Gemini client calls Google, whatever model_url says.
+                    last_error = RulesExtractionError(
+                        f"{model} would be sent to Google; allow_external is not set")
+                    print(f"[EXTRACTOR] Skipping {model}: external call not allowed", file=sys.stderr)
+                    continue
 
                 p_kwargs = {
                     "api_key": self.api_key,

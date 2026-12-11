@@ -23,6 +23,7 @@
 """
 from __future__ import annotations
 
+import sys
 import unittest
 from pathlib import Path
 
@@ -168,6 +169,7 @@ class OneFilePerDocumentTests(unittest.TestCase):
 
         self.assertEqual(len(kept), 3)
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows paths and case-insensitive file names")
     def test_the_first_seen_order_is_preserved(self):
         from rag_server.table_query import _one_file_per_document
 

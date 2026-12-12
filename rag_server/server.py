@@ -68,6 +68,79 @@ def _contains_local_path(value: str) -> bool:
     return bool(_LOCAL_PATH_PREFIX_RE.search(without_urls))
 
 
+def _redact_diagnostic(value: str) -> str:
+    """Keep what went wrong, drop where it happened.
+
+    The agent can only correct a call it understands: "Table not found: ОВ3"
+    and "label is required" are the whole fix. Paths and secrets come out;
+    if anything that still looks like a local path survives the redaction,
+    the message fails closed as `internal_error`.
+    """
+    value = _CREDENTIAL_RE.sub(r"\1[redacted-secret]", value)
+    value = _URL_USERINFO_RE.sub(r"\1[redacted-secret]@", value)
+    value = _ABS_PATH_RE.sub("[redacted-path]", value)
+    value = _DIRECTORY_RE.sub("[redacted-path]", value)
+    if _contains_local_path(value):
+        return "internal_error"
+    return value
+
+
+# One shape for every failure the agent receives, the same as blocked_result:
+# a readable `error`, a stable `error_code`, `status` and the `action` that
+# clears it.
+def _error_result(error_code: str, error: str, action: str) -> dict:
+    return {"error": error, "error_code": error_code, "status": "error", "action": action}
+
+
+def _unknown_tool_result(name: str) -> dict:
+    return _error_result(
+        "unknown_tool", f"Unknown tool: {name}",
+        "Call tools/list and use one of the listed tool names.",
+    )
+
+
+def _exception_result(exc: BaseException) -> dict:
+    """A tool raised: say which argument or which failure, never the traceback."""
+    if isinstance(exc, KeyError) and exc.args:
+        argument = str(exc.args[0])
+        return _error_result(
+            "missing_argument", f"Missing required argument: {argument}",
+            f"Pass '{argument}' and call the tool again.",
+        )
+    if isinstance(exc, (ValueError, TypeError)):
+        return _error_result(
+            "invalid_argument", f"Invalid argument: {exc}",
+            "Fix the argument value named in the error and call the tool again.",
+        )
+    detail = str(exc).strip()
+    text = f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
+    return _error_result(
+        "tool_failed", text,
+        "Retry once. If it fails again, tell the user the error text; the operator log has the details.",
+    )
+
+
+def _is_error_result(result) -> bool:
+    """Whether a tool's payload is a failure the agent has to act on.
+
+    Only the top level counts: a retrieval trace may carry `error: ""`, and a
+    reindex job listing may carry failed jobs, and neither is a failed call.
+    """
+    if isinstance(result, list):
+        return (
+            len(result) == 1 and isinstance(result[0], dict)
+            and bool(result[0].get("error"))
+        )
+    if not isinstance(result, dict):
+        return False
+    if result.get("status") in {"error", "blocked"}:
+        return True
+    debug = result.get("debug")
+    if isinstance(debug, dict) and debug.get("status") == "blocked":
+        return True
+    return bool(result.get("error"))
+
+
 def _safe_result(value, key: str | None = None, diagnostic: bool = False):
     """Remove filesystem details and raw exception text from MCP payloads."""
     if isinstance(value, list):
@@ -82,7 +155,7 @@ def _safe_result(value, key: str | None = None, diagnostic: bool = False):
         if isinstance(key, str) and key.endswith("_path") and value:
             return "[redacted-path]"
         if diagnostic and key in _DIAGNOSTIC_KEYS and _contains_local_path(value):
-            return "internal_error"
+            return _redact_diagnostic(value)
         value = _ABS_PATH_RE.sub("[redacted-path]", value)
         return _DIRECTORY_RE.sub("[redacted-path]", value)
     if not isinstance(value, dict):
@@ -103,12 +176,18 @@ def _safe_result(value, key: str | None = None, diagnostic: bool = False):
                 safe[key] = "[redacted-path]" if item else item
         elif isinstance(key, str) and key.casefold().replace("-", "_") in _SECRET_KEYS and item:
             safe[key] = "[redacted-secret]"
-        elif key in {"error", "exception", "traceback"}:
-            # Only an actual diagnostic gets replaced. Rewriting an empty value
-            # invents a failure: the retrieval trace carries `error: ""` on a
-            # healthy search, and every one of them reached the client as
-            # `internal_error`.
+        elif key == "traceback":
             safe[key] = "internal_error" if item else item
+        elif key in {"error", "exception"}:
+            # An empty value stays empty: the retrieval trace carries
+            # `error: ""` on a healthy search. A real message keeps its text,
+            # with paths and secrets taken out.
+            if isinstance(item, str):
+                safe[key] = _redact_diagnostic(item) if item else item
+            elif item:
+                safe[key] = _safe_result(item, key=key, diagnostic=True)
+            else:
+                safe[key] = item
         else:
             safe[key] = _safe_result(item, key=key, diagnostic=local_diagnostic)
     return safe
@@ -190,9 +269,15 @@ def _dispatch(name: str, arguments: dict):
         from rag_server.security import AUTH_ROLE_CTX, PERSISTENT_MODE_CTX, SERVICE_MUTATIONS_CTX
         if PERSISTENT_MODE_CTX.get():
             if not SERVICE_MUTATIONS_CTX.get():
-                return {"status": "error", "message": "Mutations disabled by persistent service policy."}
+                return {**_error_result(
+                    "mutations_disabled", "Mutations disabled by persistent service policy.",
+                    "Use the read-only tools; reindexing is turned off on this server.",
+                ), "message": "Mutations disabled by persistent service policy."}
             if AUTH_ROLE_CTX.get() != "admin":
-                return {"status": "error", "message": "Forbidden: read token cannot invoke mutating tool 'reindex_path'."}
+                return {**_error_result(
+                    "forbidden", "Forbidden: read token cannot invoke mutating tool 'reindex_path'.",
+                    "Reindexing needs the admin token; ask the operator to run it.",
+                ), "message": "Forbidden: read token cannot invoke mutating tool 'reindex_path'."}
         return reindex_path(
             path=arguments["path"],
             force=bool(arguments.get("force", False)),
@@ -204,7 +289,7 @@ def _dispatch(name: str, arguments: dict):
             limit=int(arguments.get("limit", 20)),
         )
     else:
-        return {"error": f"Unknown tool: {name}"}
+        return _unknown_tool_result(name)
 
 
 _definitions = get_tool_definitions()
@@ -219,9 +304,9 @@ async def handle_list_tools(ctx, params):
 async def _execute_call_tool(name: str, arguments: dict) -> dict:
     try:
         result = await asyncio.to_thread(_dispatch, name, arguments)
-    except Exception:
+    except Exception as exc:
         logger.exception("MCP tool failed: %s", name)
-        result = {"error": "internal_error"}
+        result = _exception_result(exc)
     return _safe_result(result)
 
 
@@ -248,7 +333,7 @@ async def handle_v2_call_tool(ctx, params):
                 types.TextContent(type="text", text=f"Input validation error: {category}")
             ])
     result = await _execute_call_tool(name, arguments)
-    return types.CallToolResult(content=[
+    return types.CallToolResult(is_error=_is_error_result(result), content=[
         types.TextContent(type="text", text=json.dumps(result, ensure_ascii=False, indent=2))
     ])
 

@@ -215,6 +215,26 @@ NAMED_NORM_LIMIT = 3
 NAMED_NORM_DEPTH = 12
 
 
+# Сколько шифров запроса отдавать точному каналу. Все идут одним сканом,
+# так что предел — про длину условия, а не про время.
+EXACT_CODE_LIMIT = 6
+
+
+def exact_channel_codes(query: str) -> list[str]:
+    """Шифры запроса для точного канала — без обозначений норм.
+
+    Обозначение нормы («СП 60.13330») в тексте есть у каждого документа,
+    который на неё ссылается: скан подстроки вернул бы ссылающиеся документы
+    вместо самой нормы. Для норм — своя защита (named_norm_guard).
+    """
+    from rag_server.named_norms import extract_norm_designations
+    from rag_server.query_shape import exact_tokens
+
+    norms = {d.casefold() for d in extract_norm_designations(query)}
+    return [c for c in exact_tokens(query)
+            if c.casefold() not in norms][:EXACT_CODE_LIMIT]
+
+
 def fill_to_top_k(focused: list[dict], pool: list[dict], top_k: int) -> list[dict]:
     """Keep the concentrated head, then top up from the pool to `top_k`.
 
@@ -549,6 +569,29 @@ def search_documents(
                 retrieval_trace["edition_status"] = "edition_unverified"
             else:
                 retrieval_trace["edition_status"] = "partial" if unresolved_norms else "verified"
+
+            # Точный канал для шифров. Полнотекстовый канал режет
+            # «П1-TRF-01-01» на п1/trf/01/01, и фрагменты с этими токенами
+            # вытесняли точные совпадения из пула: из 135 фрагментов с кодом
+            # в пул попадало 32, в пятёрке не было ни одного. Скан подстроки
+            # (~0.2 с на 1.39 млн строк) кладёт их в слияние отдельным
+            # списком; тай-брейк по exact_hits дальше поднимает их наверх.
+            codes = exact_channel_codes(effective_query)
+            exact_trace: dict = {"codes": codes, "matched": 0}
+            if codes:
+                try:
+                    from storage.vector_store import search_exact
+                    exact_rows = search_exact(
+                        lance_path, vecs[0], codes, top_k=pool_size,
+                        folder_filter=applied_folder, dataset=applied_dataset,
+                        meta_path=meta_path, trace=exact_trace,
+                    )
+                    if exact_rows:
+                        result_lists.append(exact_rows)
+                except Exception as exact_err:
+                    exact_trace["error"] = f"{type(exact_err).__name__}: {exact_err}"
+                    print(f"[tools] exact channel skipped: {exact_err}", file=sys.stderr)
+            retrieval_trace["exact_channel"] = exact_trace
             results = (
                 result_lists[0]
                 if len(result_lists) == 1
@@ -1008,11 +1051,54 @@ def get_table(
     group_by: str | None = None,
     max_rows: int = 200,
     dataset: str | None = None,
+    table: int = 1,
+    offset: int = 0,
 ) -> dict:
     """The parsed table itself: columns, rows, sections, a breakdown by column."""
     from rag_server.table_query import get_table as _impl
     return _impl(source_like, section=section, subject=subject, group_by=group_by,
-                 max_rows=int(max_rows), dataset=dataset)
+                 max_rows=int(max_rows), dataset=dataset, table=int(table),
+                 offset=int(offset))
+
+
+OCCURRENCE_MIN_CHARS = 3
+OCCURRENCE_PAGE_MAX = 200
+
+
+def find_occurrences(text: str, folder_filter: str | None = None,
+                     dataset: str | None = None, limit: int = 50,
+                     offset: int = 0) -> dict:
+    """Every place in the corpus where an identifier or phrase occurs.
+
+    search_documents answers "what is most relevant" and stops at top_k; an
+    audit needs "where does П1-TRF-01-01 occur", all of it, with the count. The
+    reply carries the full total, a per-document breakdown, and one page of
+    matches; next_offset continues it.
+    """
+    needle = " ".join(str(text or "").split())
+    if len(needle) < OCCURRENCE_MIN_CHARS:
+        return {"error": f"text must be at least {OCCURRENCE_MIN_CHARS} characters"}
+    limit = max(1, min(int(limit), OCCURRENCE_PAGE_MAX))
+    offset = max(0, int(offset))
+
+    from storage.vector_store import find_occurrences as _scan
+    lance_path, _meta = _db_paths()
+    matches = _scan(lance_path, needle, folder_filter=folder_filter, dataset=dataset)
+    by_document: dict[str, int] = {}
+    for m in matches:
+        by_document[m["file_name"]] = by_document.get(m["file_name"], 0) + 1
+    page = matches[offset:offset + limit]
+    result = {
+        "text": needle,
+        "total_matches": len(matches),
+        "documents": dict(sorted(by_document.items(), key=lambda kv: kv[1], reverse=True)),
+        "offset": offset,
+        "returned": len(page),
+        "matches": page,
+    }
+    if offset + len(page) < len(matches):
+        result["next_offset"] = offset + len(page)
+    return result
 
 
 def locate_quote(quote: str, source_path: str = "", file_name: str = "") -> dict:
@@ -1305,7 +1391,11 @@ def get_tool_definitions() -> list[dict]:
             "description": ("Deterministically SUM or COUNT a numeric column over ALL rows of a "
                             "table (smeta/spec/ВОР). Re-parses the source xlsx/pdf/docx and computes "
                             "in Python — verified totals, no LLM arithmetic. Use for 'сколько/итого/"
-                            "сумма/объём/площадь/количество'."),
+                            "сумма/объём/площадь/количество'. status: VERIFIED — every matching row "
+                            "of every candidate file counted; PARTIAL — some files unreadable or the "
+                            "file limit reached (see coverage); MIXED_UNITS — matching rows are in "
+                            "different units, so no single total: see totals_by_unit and narrow the "
+                            "subject. A quantity total carries its unit."),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1316,6 +1406,25 @@ def get_tool_definitions() -> list[dict]:
                     "dataset": {"type": "string", "description": "Optional dataset filter"},
                 },
                 "required": ["subject"],
+            },
+        },
+        {
+            "name": "find_occurrences",
+            "description": ("Every place in the indexed corpus where an identifier or phrase "
+                            "occurs — a sheet code, room code, equipment mark, clause text — "
+                            "with the full count, a per-document breakdown and paged matches "
+                            "(snippet, file, section). Use for 'где встречается', 'во скольких "
+                            "документах', audits; search_documents stops at top_k."),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string", "description": "Identifier or phrase, at least 3 characters; matched case-insensitively as a whole token"},
+                    "folder_filter": {"type": "string", "description": "Optional source_path substring"},
+                    "dataset": {"type": "string", "description": "Optional dataset filter"},
+                    "limit": {"type": "number", "description": "Matches per page (default 50, max 200)"},
+                    "offset": {"type": "number", "description": "Pass next_offset of the previous page to continue"},
+                },
+                "required": ["text"],
             },
         },
         {
@@ -1332,7 +1441,9 @@ def get_tool_definitions() -> list[dict]:
                     "section": {"type": "string", "description": "Optional: keep only rows under a section whose title contains this"},
                     "subject": {"type": "string", "description": "Optional: keep only rows matching these words"},
                     "group_by": {"type": "string", "description": "Optional: part of a column header, e.g. 'тип' or 'марка' — returns a count per distinct value"},
-                    "max_rows": {"type": "number", "description": "How many rows to return (default 200); total_rows always reports the real count"},
+                    "max_rows": {"type": "number", "description": "Rows per page (default 200, at most 500); total_rows always reports the real count, next_offset continues"},
+                    "offset": {"type": "number", "description": "Row to start from; pass next_offset of the previous page to continue"},
+                    "table": {"type": "number", "description": "Which table of the file (1 = largest; see tables in the reply)"},
                     "dataset": {"type": "string", "description": "Optional dataset filter"},
                 },
                 "required": ["source_like"],

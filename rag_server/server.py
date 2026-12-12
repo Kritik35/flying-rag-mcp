@@ -18,7 +18,7 @@ from rag_server.tools import (
     get_tool_definitions, search_documents, list_indexed, reindex_path,
     graph_neighbors, search_rules, reindex_status, extract_structured_values,
     locate_quote,
-    search_drawings, sum_table_values, get_table
+    search_drawings, sum_table_values, get_table, find_occurrences
 )
 
 # Eagerly import retrieval dependencies to avoid import locks in asyncio worker threads
@@ -153,6 +153,14 @@ def _dispatch(name: str, arguments: dict):
             op=arguments.get("op", "sum"),
             dataset=arguments.get("dataset"),
         )
+    elif name == "find_occurrences":
+        return find_occurrences(
+            text=arguments["text"],
+            folder_filter=arguments.get("folder_filter"),
+            dataset=arguments.get("dataset"),
+            limit=int(arguments.get("limit", 50)),
+            offset=int(arguments.get("offset", 0)),
+        )
     elif name == "get_table":
         return get_table(
             source_like=arguments["source_like"],
@@ -161,6 +169,8 @@ def _dispatch(name: str, arguments: dict):
             group_by=arguments.get("group_by"),
             max_rows=int(arguments.get("max_rows", 200)),
             dataset=arguments.get("dataset"),
+            table=int(arguments.get("table", 1)),
+            offset=int(arguments.get("offset", 0)),
         )
     elif name == "search_rules":
         return search_rules(

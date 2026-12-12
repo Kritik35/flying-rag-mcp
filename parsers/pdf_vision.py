@@ -5,7 +5,8 @@ parsers/pdf_vision.py
 PDF parser for flying-rag:
   1. Text extraction via fitz (PyMuPDF) — all pages
   2. Table extraction: PyMuPDF find_tables() → pdfplumber fallback
-  3. Vision LLM (Gemini) only for scanned pages (no text layer)
+  3. Vision LLM (Gemini) only for scanned pages (no text layer), and only when
+     config vision_ocr has enabled and allow_external set to true
 
 Replaces the prototype that processed only page 0.
 """
@@ -180,17 +181,62 @@ def _render_page_b64(page) -> str:
     return base64.b64encode(pix.tobytes("png")).decode()
 
 
+VISION_DEFAULT_MODEL = "gemini-2.5-flash"
+
+
+def _vision_cfg() -> dict:
+    try:
+        from config_loader import load_config
+
+        return load_config().get("vision_ocr") or {}
+    except Exception:
+        return {}
+
+
+def vision_ocr_state(cfg: dict | None = None) -> str:
+    """Whether scanned pages may be sent to Gemini, and if not, why.
+
+    Gemini is an outside service: a page sent there leaves the machine. A key
+    in the environment used to be enough to send it, so a key set for some
+    other tool quietly opened the corpus to Google. Now it takes an explicit
+    decision in config, the same as the ColPali API backend:
+
+        vision_ocr:
+          enabled: true
+          allow_external: true
+
+    Returns "on", "off" (not enabled), "no_consent" (enabled without
+    allow_external) or "no_key" (allowed, but GEMINI_API_KEY is empty).
+    """
+    cfg = _vision_cfg() if cfg is None else (cfg or {})
+    if cfg.get("enabled") is not True:
+        return "off"
+    if cfg.get("allow_external") is not True:
+        return "no_consent"
+    if not os.environ.get("GEMINI_API_KEY", "").strip():
+        return "no_key"
+    return "on"
+
+
 def _call_vision_llm(b64: str) -> str:
-    """Call Gemini Vision API on a scanned page image. Returns text."""
-    api_key = os.environ.get("GEMINI_API_KEY", "")
-    if not api_key:
+    """Call Gemini Vision API on a scanned page image. Returns text.
+
+    Nothing is sent unless vision_ocr_state() is "on". The key goes in the
+    x-goog-api-key header, never in the URL, so it does not end up in proxy
+    and server logs.
+    """
+    cfg = _vision_cfg()
+    if vision_ocr_state(cfg) != "on":
         return ""
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    model = str(cfg.get("model") or VISION_DEFAULT_MODEL)
 
     import requests
     url = (
         f"https://generativelanguage.googleapis.com/v1beta"
-        f"/models/gemini-2.5-flash:generateContent?key={api_key}"
+        f"/models/{model}:generateContent"
     )
+    headers = {"x-goog-api-key": api_key}
     payload = {
         "contents": [{
             "parts": [
@@ -200,7 +246,7 @@ def _call_vision_llm(b64: str) -> str:
         }],
     }
     try:
-        r = requests.post(url, json=payload, timeout=60)
+        r = requests.post(url, json=payload, headers=headers, timeout=60)
         r.raise_for_status()
         data = r.json()
         return data["candidates"][0]["content"]["parts"][0]["text"]
@@ -443,6 +489,10 @@ def parse(path: Path) -> ParsedDocument:
             extra={"error": str(e)},
         )
 
+    if ocr_report.get("status") != "not_needed":
+        # Which OCR read the scanned pages, and why Gemini did not if it did
+        # not: "off", "no_consent", "no_key" or "on".
+        ocr_report["vision_ocr"] = vision_ocr_state()
     full_text = "\n\n".join(p for p in text_parts if p.strip())
 
     return ParsedDocument(

@@ -74,12 +74,24 @@ rules_extraction:
   model_id: qwen3.5-9b-FLM       # один локальный endpoint
   api_key: lemonade              # или переменная окружения OPENROUTER_API_KEY / .env
   max_workers: 1
+  # Адрес не на этой машине (OpenRouter, Gemini и т. п.) получает куски
+  # нормативных документов. Без allow_external: true извлечение на такой адрес
+  # не включается. Нет раздела, пустой раздел или ошибка в YAML = выключено.
+  allow_external: false
   # Для backfill через OpenRouter можно задать список моделей-фолбэков
   # (перебираются по очереди при ошибке/лимите) вместо одного model_id:
   # models:
   #   - openai/gpt-oss-120b:free
   #   - qwen/qwen3-next-80b-a3b-instruct:free
   #   - meta-llama/llama-3.3-70b-instruct:free
+
+# Распознавание сканов PDF через Gemini Vision (внешний сервис Google).
+# Страницы уходят наружу только при enabled: true и allow_external: true;
+# ключ берётся из GEMINI_API_KEY. Иначе сканы читает локальный OCR.
+vision_ocr:
+  enabled: false
+  allow_external: false
+  model: gemini-2.5-flash
 
 # Поведение поиска (retrieval post-processing).
 retrieval:

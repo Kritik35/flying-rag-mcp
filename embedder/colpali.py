@@ -60,22 +60,30 @@ def external_allowed(cfg: dict) -> bool:
     included, and the query text to the provider. That needs its own
     decision: colpali.allow_external: true. A local backend sends nothing.
     """
-    if str(cfg.get("backend", "off")).lower() != "api":
+    from config_loader import backend_name
+    if backend_name(cfg) != "api":
         return True
     return cfg.get("allow_external") is True
 
 
-def is_enabled() -> bool:
+def _refuse_external(cfg: dict) -> str:
     global _CONSENT_WARNED
+    provider = cfg.get("api_provider") or "jina"
+    message = (f"colpali backend=api would send documents to {provider}; "
+               "set colpali.allow_external: true to allow it")
+    if not _CONSENT_WARNED:
+        print(f"[colpali] {message}", file=sys.stderr)
+        _CONSENT_WARNED = True
+    return message
+
+
+def is_enabled() -> bool:
+    from config_loader import backend_name
     cfg = _cfg()
-    if not (bool(cfg.get("enabled", False)) and cfg.get("backend", "off") != "off"):
+    if not (bool(cfg.get("enabled", False)) and backend_name(cfg) != "off"):
         return False
     if not external_allowed(cfg):
-        if not _CONSENT_WARNED:
-            provider = cfg.get("api_provider") or "jina"
-            print(f"[colpali] backend=api would send documents to {provider}; "
-                  "set colpali.allow_external: true to allow it", file=sys.stderr)
-            _CONSENT_WARNED = True
+        _refuse_external(cfg)
         return False
     return True
 
@@ -324,8 +332,13 @@ def _embed_api(images, cfg: dict):
 
 def search_visual(query: str, top_k: int = 5) -> list[dict]:
     """Query the isolated ColPali visual store with a text query (cross-modal).
-    Returns [] if the store/backend is unavailable."""
+    Returns [] if the store/backend is unavailable, or if the backend is
+    external and sending the query out was not allowed. Every caller checks
+    is_enabled() first; this guard keeps a new caller from skipping it."""
     cfg = _cfg()
+    if not external_allowed(cfg):
+        _refuse_external(cfg)
+        return []
     provider = (cfg.get("api_provider") or "jina").lower()
     store = _store_path()
     if not store.exists():
@@ -375,7 +388,11 @@ def maybe_index_visual(pdf_path: Path) -> int:
         return 0
 
     cfg = _cfg()
-    backend = cfg.get("backend", "off")
+    if not external_allowed(cfg):
+        _refuse_external(cfg)
+        return 0
+    from config_loader import backend_name
+    backend = backend_name(cfg)
     model_name = cfg.get("model", "vidore/colqwen2-v1.0")
     max_pages = int(cfg.get("max_pages", 30))
     dpi = int(cfg.get("dpi", 120))

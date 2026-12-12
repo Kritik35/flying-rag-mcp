@@ -90,6 +90,17 @@ class SearchExactTests(unittest.TestCase):
 
         self.assertEqual(rows[0]["file_name"], "two.pdf")
 
+    def test_a_code_in_another_case_is_the_same_code(self):
+        db = _store([
+            ("лист ов3-с-00-10.02, схема", [1, 0, 0, 0], r"C:\p\low.pdf"),
+            ("Лист ОВ3-С-00-10.02", [0, 1, 0, 0], r"C:\p\up.pdf"),
+            ("Лист ОВ3-С-00-10.021", [1, 0, 0, 0], r"C:\p\other.pdf"),
+        ])
+
+        rows = vector_store.search_exact(db, Q, ["ОВ3-С-00-10.02"], top_k=10, dim=4)
+
+        self.assertEqual(sorted(r["file_name"] for r in rows), ["low.pdf", "up.pdf"])
+
     def test_the_scope_filter_is_respected(self):
         db = _store([
             ("П1-TRF-01-01", [1, 0, 0, 0], r"C:\НТД\norm.pdf"),

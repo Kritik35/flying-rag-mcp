@@ -510,8 +510,11 @@ def search_exact(db_path: Path, query_embedding: list[float], codes: list[str],
     if dim is None:
         dim = len(query_embedding)
     _, table = _get_table(db_path, dim)
+    # lower() on both sides, as in find_occurrences: a code written in lower
+    # case ("ов3-с-00-10.02") is the same code, and _contains_whole below
+    # already compares case-folded text.
     like = " OR ".join(
-        "text LIKE '%" + c.replace("'", "''") + "%'" for c in codes)
+        "lower(text) LIKE '%" + c.casefold().replace("'", "''") + "%'" for c in codes)
     where = f"({like})"
     scope = _scope_where(folder_filter, dataset)
     if scope:

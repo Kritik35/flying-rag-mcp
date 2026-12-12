@@ -127,6 +127,15 @@ oda:
   converter_path: C:\Program Files\ODA\ODAFileConverter\ODAFileConverter.exe
   temp_dir: data/oda_temp
 
+# Поиск по коллекции Л.Е.С. в Qdrant: search_documents(use_les_db=true).
+# Запрос векторизуется эмбеддером Flying RAG, поэтому в коллекции должны быть
+# векторы той же модели и размерности. Если поиск выключен или Qdrant не
+# отвечает, search_documents возвращает blocked с кодом, а не ищет в LanceDB.
+les_integration:
+  enabled: false
+  qdrant_url: http://127.0.0.1:6333
+  collection_name: les_rag
+
 storage:
   lancedb_path: data/lancedb
   metadata_db: data/metadata.db

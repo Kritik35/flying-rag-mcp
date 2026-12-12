@@ -299,6 +299,68 @@ def merge_search_traces(sub_traces: list[dict], subquery_count: int) -> dict:
     }
 
 
+def _search_les(query: str, *, folder_filter: str | None, top_k: int,
+                dataset: str | None, debug: bool) -> list[dict] | dict:
+    """search_documents(use_les_db=True): the Л.Е.С. collection in Qdrant.
+
+    The agent asked for that collection, so when it cannot be searched the
+    answer says so with a code. It used to fall back to LanceDB, or return an
+    empty list, and the agent took either for an answer from Qdrant.
+    """
+    from embedder.client import get_embeddings
+    from storage.les_qdrant_client import LesBridgeError, LesQdrantBridge
+
+    top_k = max(1, min(top_k, 20))
+    try:
+        bridge = LesQdrantBridge()
+    except Exception as exc:
+        return blocked_result(
+            "les_unavailable", f"Не удалось подключиться к Qdrant: {type(exc).__name__}.",
+            "Проверьте раздел les_integration в config.yaml и что Qdrant запущен.", debug=debug,
+        )
+    if bridge.config_error:
+        return blocked_result(
+            "les_config_unreadable", "Не удалось прочитать config.yaml для поиска в Л.Е.С.",
+            "Исправьте config.yaml.", debug=debug,
+        )
+    if not bridge.enabled:
+        return blocked_result(
+            "les_disabled", "Поиск по коллекции Л.Е.С. в Qdrant выключен.",
+            "Включите les_integration.enabled в config.yaml или ищите без use_les_db.",
+            debug=debug,
+        )
+    try:
+        emb = get_embeddings([query], is_query=True)[0]
+    except Exception as exc:
+        print(f"[tools] embedding for Les Qdrant failed: {exc}", file=sys.stderr)
+        return blocked_result(
+            "les_embedding_failed", "Не удалось получить вектор запроса для поиска в Л.Е.С.",
+            "Проверьте, что сервер эмбеддингов запущен.", debug=debug,
+        )
+    try:
+        results = bridge.search(query_embedding=emb, top_k=top_k,
+                                folder_filter=folder_filter, dataset=dataset)
+    except LesBridgeError as exc:
+        print(f"[tools] Les Qdrant search failed: {exc}", file=sys.stderr)
+        return blocked_result(
+            "les_unavailable", "Qdrant не ответил на запрос к коллекции Л.Е.С.",
+            f"Проверьте, что Qdrant доступен по {bridge.url} и коллекция "
+            f"{bridge.collection_name} существует.", debug=debug,
+        )
+    if debug:
+        return {
+            "query": query,
+            "results": results,
+            "debug": {
+                "status": "ok" if results else "empty",
+                "backend": "les_qdrant",
+                "collection": bridge.collection_name,
+                "channels": ["les_qdrant"],
+            },
+        }
+    return results
+
+
 def search_documents(
     query: str,
     folder_filter: str | None = None,
@@ -323,22 +385,8 @@ def search_documents(
     from storage.source_focus import concentrate_sources
 
     if use_les_db:
-        from storage.les_qdrant_client import LesQdrantBridge
-        from embedder.client import get_embeddings
-        bridge = LesQdrantBridge(str(ROOT / "config.yaml"))
-        if bridge.enabled:
-            emb = get_embeddings([query], is_query=True)[0]
-            results = bridge.search(
-                query_embedding=emb, 
-                top_k=top_k, 
-                folder_filter=folder_filter, 
-                dataset=dataset
-            )
-            if debug:
-                return {"query": query, "results": results, "bridge_used": True}
-            return results
-        else:
-            print("[tools] Les Qdrant bridge is disabled in config.yaml. Falling back to LanceDB.", file=sys.stderr)
+        return _search_les(query, folder_filter=folder_filter, top_k=top_k,
+                           dataset=dataset, debug=debug)
 
     lance_path, meta_path = _db_paths()
     top_k = max(1, min(top_k, 20))
@@ -1216,7 +1264,7 @@ def get_tool_definitions() -> list[dict]:
                     "use_cache":     {"type": "boolean", "description": "Use semantic query cache (optional, default true)"},
                     "debug":         {"type": "boolean", "description": "Return routing/retrieval debug trace (optional, default false)"},
                     "include_visual": {"type": "boolean", "description": "Also return ColPali drawing hits as {results, visual} (optional, default false)"},
-                    "use_les_db":    {"type": "boolean", "description": "Query the external Les Qdrant DB instead of the local LanceDB (optional, default false)"},
+                    "use_les_db":    {"type": "boolean", "description": "Search the Л.Е.С. collection in Qdrant (les_integration in config.yaml) instead of the local LanceDB. Returns a blocked result with a code if that collection is off or unreachable; it never falls back to LanceDB. Results carry only file_name, not a full path (optional, default false)"},
                 },
                 "required": ["query"],
             },

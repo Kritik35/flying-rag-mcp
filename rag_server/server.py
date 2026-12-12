@@ -130,6 +130,7 @@ def _dispatch(name: str, arguments: dict):
             use_cache=bool(arguments.get("use_cache", True)),
             debug=bool(arguments.get("debug", False)),
             include_visual=bool(arguments.get("include_visual", False)),
+            use_les_db=bool(arguments.get("use_les_db", False)),
         )
     elif name == "extract_structured_values":
         return extract_structured_values(

@@ -282,5 +282,69 @@ class FolderFilterTests(unittest.TestCase):
         self.assertEqual(found, [self.PATHS[0]])
 
 
+class ParentSourceSpellingTests(unittest.TestCase):
+    """A parent chunk is served when its stored path names the same file.
+
+    The parser stores the resolved path and the indexer the path it walked to.
+    On Windows the two can differ (an 8.3 short name, letter case, the other
+    separator), and every result then fell back to its child chunk.
+    """
+
+    def _search(self, parent_source: str, child_source: str):
+        import sqlite3
+        from contextlib import closing
+        from types import SimpleNamespace
+
+        from storage import vector_store as vs
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        meta = Path(tmp.name) / "metadata.db"
+        with closing(sqlite3.connect(meta)) as db:
+            db.execute("create table parent_chunks(parent_id, source_path, parent_text)")
+            db.execute("insert into parent_chunks values ('p', ?, 'Parent text')", (parent_source,))
+            db.commit()
+        row = dict(chunk_id="c", parent_id="p", doc_id="d", text="Child",
+                   source_path=child_source, file_name="a.pdf", section="")
+
+        class Builder:
+            def limit(self, n): return self
+            def where(self, *a, **kw): return self
+            def to_list(self): return [row]
+
+        tbl = SimpleNamespace(search=lambda *a, **kw: Builder(), list_indices=lambda: [])
+        trace = {}
+        with patch.object(vs, "_get_table", return_value=(None, tbl)), \
+                patch.object(vs, "_apply_ann_params", side_effect=lambda q: q):
+            hits = vs.search(meta.parent, [1.0, 0.0], alpha=1.0, query_text="",
+                             trace=trace, meta_path=meta)
+        return hits, trace["parent_hydration"]
+
+    def test_the_other_separator_and_case_still_hydrate(self):
+        hits, hydration = self._search(r"D:\Проекты\4БА\a.pdf", "d:/проекты/4ба/a.pdf")
+        self.assertEqual(hits[0]["text"], "Parent text")
+        self.assertEqual(hydration["source_mismatch"], 0)
+
+    def test_two_names_for_one_folder_still_hydrate(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        real = Path(tmp.name) / "real"
+        real.mkdir()
+        (real / "a.pdf").write_bytes(b"x")
+        alias = Path(tmp.name) / "alias"
+        try:
+            os.symlink(real, alias, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("this system does not allow a folder link here")
+        hits, hydration = self._search(str(alias / "a.pdf"), str((real / "a.pdf").resolve()))
+        self.assertEqual(hits[0]["text"], "Parent text")
+        self.assertEqual(hydration["source_mismatch"], 0)
+
+    def test_another_file_is_still_refused(self):
+        hits, hydration = self._search(r"D:\Docs\other.pdf", r"D:\Docs\a.pdf")
+        self.assertEqual(hits[0]["text"], "Child")
+        self.assertEqual(hydration["source_mismatch"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -64,7 +64,9 @@ class ConfigPathTests(unittest.TestCase):
                 # the current one, so leave it before cleanup runs.
                 os.chdir(self.cwd)
 
-        self.assertEqual(resolved, expected)
+        # Windows may give the temp folder as an 8.3 short name ("RUNNER~1")
+        # on one side and the long name on the other; both are the same file.
+        self.assertEqual(resolved.parent.resolve() / resolved.name, expected)
 
 
 class LoadConfigTests(unittest.TestCase):

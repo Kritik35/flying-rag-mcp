@@ -23,6 +23,27 @@ def matches(source_path: str, folder_filter: str) -> bool:
     return not needle or needle in normalize(source_path)
 
 
+def same_file(a: str, b: str) -> bool:
+    """Whether two stored source paths name the same file.
+
+    The parsers store the resolved path, while the indexer records the path it
+    walked to. On Windows those can differ for one file: an 8.3 short name
+    ("RUNNER~1"), another letter case or the other separator. Comparing the
+    raw strings then threw away every parent chunk of that file.
+    """
+    if a == b:
+        return True
+    if not a or not b:
+        return False
+    if normalize(a) == normalize(b):
+        return True
+    import os
+    try:
+        return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+    except (OSError, ValueError):
+        return False
+
+
 def is_full_file_path(folder_filter: str) -> bool:
     value = str(folder_filter or "")
     absolute = ":\\" in value or ":/" in value or value.startswith(("\\", "/"))

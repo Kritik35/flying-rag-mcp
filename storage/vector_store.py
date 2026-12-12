@@ -637,11 +637,13 @@ def search(
     else:
         hydration_error = "metadata_db_missing"
 
+    from storage.path_filter import same_file
+
     out = []
     source_mismatch = 0
     for r in deduped_rows[:top_k]:
         parent = parent_texts.get(r.get("parent_id"))
-        if parent and parent[0] != r.get("source_path"):
+        if parent and not same_file(parent[0], r.get("source_path") or ""):
             source_mismatch += 1
             parent = None
         hit = build_search_result(r, parent_text=parent[1] if parent else None)

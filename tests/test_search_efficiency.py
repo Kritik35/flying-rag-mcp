@@ -72,7 +72,7 @@ class SearchEfficiencyTests(unittest.TestCase):
                                                         with patch("rag_server.crag.grade_retrieval", return_value=verdict):
                                                             out = tools.search_documents("plain query", top_k=1, use_cache=True)
 
-        self.assertEqual(out, [result])
+        self.assertEqual(out, [dict(result, match_quality="strong")])
         self.assertEqual(calls, [["plain query"]])
 
 

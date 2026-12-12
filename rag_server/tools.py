@@ -193,6 +193,40 @@ def blocked_result(
     return [payload]
 
 
+# What the agent is told about the whole answer, on the first result. The
+# grade is the CRAG verdict the search already computes; until now it only
+# reached the client with debug=true, so a weak answer looked like a strong
+# one. The thresholds behind it (crag.CORRECT_MIN, AMBIGUOUS_MIN) were set on
+# the golden set and are worth checking against the baseline measurement.
+_MATCH_HINTS = {
+    "strong": "",
+    "weak": ("The passages only partly match. Read them before quoting; ask again with "
+             "the norm designation, clause or exact term, or narrow folder_filter."),
+    "partial": ("Part of what was asked was not confirmed in the returned text; see "
+                "evidence_status. Quote only what the passages say."),
+    "none": ("Nothing in the index matches well. Try other words, check with list_indexed "
+             "that the document is indexed, or say that the documents do not cover it."),
+}
+
+
+def match_quality(verdict, results: list[dict]) -> dict:
+    """`match_quality` and `match_hint` for the first result, or {} for no results."""
+    if not results:
+        return {}
+    label = getattr(verdict, "label", "")
+    if label == "correct":
+        quality, hint = "strong", _MATCH_HINTS["strong"]
+    elif label == "uncertain":
+        quality, hint = "weak", _MATCH_HINTS["partial"]
+    elif label == "ambiguous":
+        quality, hint = "weak", _MATCH_HINTS["weak"]
+    else:
+        quality, hint = "none", _MATCH_HINTS["none"]
+    if not any(r.get("text") or r.get("child_text") for r in results):
+        quality, hint = "none", _MATCH_HINTS["none"]
+    return {"match_quality": quality, **({"match_hint": hint} if hint else {})}
+
+
 # How many named norms get their own restricted read, and how deep. The guard
 # is one ranked list among the subqueries, so its influence stays bounded.
 #
@@ -670,7 +704,7 @@ def search_documents(
         cache_text = use_cache and not (debug or include_visual or rerank is True or unresolved_norms or any(r.target.clause for r in multi_res.resolutions))
         if cache_text:
             from storage.vector_store import ANN_NPROBES, ANN_REFINE_FACTOR
-            identity = ["returned-evidence-v2", query, _cfg().get("retrieval") or {}, ANN_NPROBES, ANN_REFINE_FACTOR]
+            identity = ["returned-evidence-v3", query, _cfg().get("retrieval") or {}, ANN_NPROBES, ANN_REFINE_FACTOR]
             key_bytes = json.dumps(identity, sort_keys=True, ensure_ascii=False).encode("utf-8")
             scope_key += "|" + hashlib.sha256(key_bytes).hexdigest()
             hit = cache.lookup_exact(query, scope_key=scope_key)
@@ -763,6 +797,9 @@ def search_documents(
             verdict = CragVerdict("uncertain", 0.0, detail["evidence_reason"], False)
             final = project_evidence.annotate(final, detail)
             retrieval_info.update(detail)
+        quality = match_quality(verdict, final)
+        if quality and final:
+            final = [dict(final[0], **quality), *final[1:]]
         if cache_text and final and not is_degraded and rerank_decision.reason != "forced":
             cache.store(query, None, final, scope_key=scope_key)
 
@@ -824,6 +861,7 @@ def search_documents(
                 "decision_reason": rerank_decision.reason,
                 **rerank_info,
             },
+            "match_quality": (quality or {}).get("match_quality", "none"),
             "crag": {
                 "verdict": verdict.label,
                 "confidence": verdict.confidence,
@@ -1212,7 +1250,9 @@ def get_tool_definitions() -> list[dict]:
                             "designation or a code; a named clause of a norm comes back first "
                             "with section 'Пункт N'. Each result: file_name, source_path, section, text (the "
                             "surrounding context), child_text (the passage that matched), score. "
-                            "The first result may carry evidence_status: partial with "
+                            "The first result carries match_quality: strong, weak or none, "
+                            "with match_hint saying what to do next when it is not strong. "
+                            "It may also carry evidence_status: partial with "
                             "unresolved_targets or unconfirmed_quantities: the norm, clause or "
                             "number you asked for was not confirmed in the returned text, so do "
                             "not quote it as found. Results have no page: for a citation with a "

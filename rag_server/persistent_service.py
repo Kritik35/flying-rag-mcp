@@ -228,17 +228,19 @@ def serve_persistent(
         return f"Input validation error: {cat}"
 
     def _pack_result(out):
+        is_error = rag_srv._is_error_result(out)
         if fmt == "S2":
             wrapped = {"result": out}
             out_validator.validate(wrapped)
-            return mt.CallToolResult.model_validate({"content": [], "structuredContent": wrapped})
+            return mt.CallToolResult.model_validate(
+                {"content": [], "structuredContent": wrapped, "isError": is_error})
         text_out = json.dumps(
             out,
             ensure_ascii=False,
             separators=(",", ":") if fmt == "compact" else None,
             indent=None if fmt == "compact" else 2,
         )
-        return mt.CallToolResult(content=[mt.TextContent(type="text", text=text_out)])
+        return mt.CallToolResult(content=[mt.TextContent(type="text", text=text_out)], is_error=is_error)
 
     def _make_tools_list():
         out = []
@@ -260,9 +262,9 @@ def serve_persistent(
             out = await admission.execute(_safe_call, req_tag, "http", name, arguments)
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except Exception as exc:
             logging.getLogger("flying_rag.persistent").exception("Tool failure: %s", name)
-            out = {"error": "internal_error"}
+            out = rag_srv._safe_result(rag_srv._exception_result(exc))
         if isinstance(out, dict) and out.get("_busy"):
             return mt.CallToolResult(
                 content=[

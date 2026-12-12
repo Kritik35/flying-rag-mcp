@@ -1,4 +1,5 @@
 import asyncio
+import json
 import importlib
 import logging
 import os
@@ -82,7 +83,9 @@ class RuntimeHardeningTests(unittest.TestCase):
         with patch.object(server, "_dispatch", side_effect=RuntimeError(secret)):
             result = asyncio.run(server.handle_call_tool("search_documents", {}))
         self.assertNotIn(secret, result[0].text)
-        self.assertIn("internal_error", result[0].text)
+        payload = json.loads(result[0].text)
+        self.assertEqual(payload["error_code"], "tool_failed")
+        self.assertEqual(payload["error"], "RuntimeError: [redacted-path]")
 
     def test_successful_public_result_preserves_documented_path_fields(self):
         from rag_server.server import _safe_result
@@ -112,7 +115,7 @@ class RuntimeHardeningTests(unittest.TestCase):
             "error": f"failed while opening {secret}",
         }]})
         self.assertEqual(result["jobs"][0]["path"], "reindex secret.log")
-        self.assertEqual(result["jobs"][0]["error"], "internal_error")
+        self.assertEqual(result["jobs"][0]["error"], "failed while opening [redacted-path]")
 
     def test_sanitizer_preserves_urls_and_trailing_prose(self):
         from rag_server.server import _safe_result
@@ -120,7 +123,7 @@ class RuntimeHardeningTests(unittest.TestCase):
         message = r"failed at C:\Private Files\report.pdf while indexing continued"
         result = _safe_result({"status": "error", "url": url, "message": message})
         self.assertEqual(result["url"], url)
-        self.assertEqual(result["message"], "internal_error")
+        self.assertEqual(result["message"], "failed at [redacted-path] while indexing continued")
         note = _safe_result({"note": message})
         self.assertEqual(note["note"], "failed at [redacted-path] while indexing continued")
 
@@ -131,8 +134,10 @@ class RuntimeHardeningTests(unittest.TestCase):
             "message": r"failed at C:\Private Files\Corpus Directory while indexing continued",
             "detail": r"failed at \\fileserver\secret share\Corpus during status refresh",
         })
-        self.assertEqual(result["message"], "internal_error")
-        self.assertEqual(result["detail"], "internal_error")
+        # A directory has no extension to mark its end, so the rest of the
+        # sentence goes with it. The point survives: something failed here.
+        self.assertEqual(result["message"], "failed at [redacted-path]")
+        self.assertEqual(result["detail"], "failed at [redacted-path]")
 
     def test_diagnostic_unix_directory_fails_closed_but_url_does_not(self):
         from rag_server.server import _safe_result
@@ -141,7 +146,7 @@ class RuntimeHardeningTests(unittest.TestCase):
             "debug": "failed under /srv/private corpus while refreshing",
             "message": "provider https://example.com/api/v1 unavailable",
         })
-        self.assertEqual(result["debug"], "internal_error")
+        self.assertEqual(result["debug"], "failed under [redacted-path]")
         self.assertEqual(result["message"], "provider https://example.com/api/v1 unavailable")
 
     def test_empty_diagnostic_fields_are_not_reported_as_an_error(self):
@@ -164,7 +169,7 @@ class RuntimeHardeningTests(unittest.TestCase):
         secret = str(Path.cwd() / "private" / "metadata.db")
 
         result = _safe_result({"parent_hydration": {"error": f"db not found: {secret}"}})
-        self.assertEqual(result["parent_hydration"]["error"], "internal_error")
+        self.assertEqual(result["parent_hydration"]["error"], "db not found: [redacted-path]")
 
     def test_rules_extractor_scopes_proxy_only_for_localhost(self):
         from storage.rules_extractor import _provider_http_kwargs

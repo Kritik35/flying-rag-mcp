@@ -1196,25 +1196,41 @@ def reindex_status(job_id: str | None = None, limit: int = 20) -> dict:
         return {"error": str(e)}
 
 
+# search_documents still takes alpha, use_cache and debug: the evaluation
+# scripts and the operator use them. They are left out of the schema because
+# an agent that sees a knob turns it at random, and none of them changes what
+# the agent gets as an answer.
 def get_tool_definitions() -> list[dict]:
     return [
         {
             "name": "search_documents",
-            "description": "Semantic search over documents (GOST, SP, PD, IFC).",
+            "description": ("Find passages in the indexed documents (ГОСТ, СП, СНиП, проектная "
+                            "документация, спецификации, IFC) that answer a question in words: "
+                            "'какой расход воздуха', 'требования к огнезадерживающим клапанам', "
+                            "'СП 60.13330 п. 7.2'. Searches by meaning and by exact words at "
+                            "once and leans to exact words when the query names a norm "
+                            "designation or a code; a named clause of a norm comes back first "
+                            "with section 'Пункт N'. Each result: file_name, source_path, section, text (the "
+                            "surrounding context), child_text (the passage that matched), score. "
+                            "The first result may carry evidence_status: partial with "
+                            "unresolved_targets or unconfirmed_quantities: the norm, clause or "
+                            "number you asked for was not confirmed in the returned text, so do "
+                            "not quote it as found. Results have no page: for a citation with a "
+                            "page call locate_quote with the passage. For totals over a table use "
+                            "sum_table_values, for a whole table get_table, for drawings "
+                            "search_drawings. An empty list means nothing matched; a result with "
+                            "error_code and action means the search did not run."),
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "query":         {"type": "string",  "description": "Search query"},
-                    "folder_filter": {"type": "string",  "description": "Filter by folder path (optional)"},
-                    "top_k":         {"type": "number",  "description": "Number of results (1-20)"},
-                    "dataset":       {"type": "string",  "description": "Dataset name (optional)"},
+                    "query":         {"type": "string",  "description": "The question in plain words, with any norm designation, clause or sheet code as written, e.g. 'СП 7.13130.2013 п. 6.10 скорость в воздуховоде'"},
+                    "folder_filter": {"type": "string",  "description": "Optional: part of a folder path or project name to search only there, e.g. '4БА'. Inferred from the query when omitted"},
+                    "top_k":         {"type": "number",  "description": "How many results (1-20, default 5)"},
+                    "dataset":       {"type": "string",  "description": "Optional: one dataset, e.g. 'normative' for norms only. Inferred from the query when omitted"},
                     "rerank":        {
                         "type": ["boolean", "null"],
                         "description": "Enable LLM reranking: true=force, false=off, null/omitted=auto by config",
                     },
-                    "alpha":         {"type": "number",  "description": "Vector search weight. Omit for automatic routing (0.25 for exact identifiers, otherwise 0.7). Explicit weights override routing."},
-                    "use_cache":     {"type": "boolean", "description": "Use semantic query cache (optional, default true)"},
-                    "debug":         {"type": "boolean", "description": "Return routing/retrieval debug trace (optional, default false)"},
                     "include_visual": {"type": "boolean", "description": "Also return ColPali drawing hits as {results, visual} (optional, default false)"},
                     "use_les_db":    {"type": "boolean", "description": "Query the external Les Qdrant DB instead of the local LanceDB (optional, default false)"},
                 },
@@ -1223,13 +1239,20 @@ def get_tool_definitions() -> list[dict]:
         },
         {
             "name": "search_rules",
-            "description": "Search extracted engineering compliance rules.",
+            "description": ("Look up numeric requirements already extracted from the norms as "
+                            "rows: subject, parameter, operator, value, unit, condition, "
+                            "rule_text and source_path. Use for a limit or threshold: 'не более "
+                            "какой скорости', 'минимальное расстояние', 'предел огнестойкости'. "
+                            "query is matched as one substring of rule_text, subject or "
+                            "parameter, so pass one or two words, not a sentence. It only knows rules the extractor has seen, so an empty list does "
+                            "not mean the norm has no such requirement: then ask "
+                            "search_documents, which reads the text itself."),
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "query":     {"type": "string", "description": "Search query"},
-                    "subject":   {"type": "string", "description": "Subject filter (optional)"},
-                    "parameter": {"type": "string", "description": "Parameter filter (optional)"},
+                    "query":     {"type": "string", "description": "One or two words found as-is in the rule, e.g. 'скорость'"},
+                    "subject":   {"type": "string", "description": "Optional: what the rule is about, part of a word, e.g. 'воздуховод'"},
+                    "parameter": {"type": "string", "description": "Optional: the measured quantity, part of a word, e.g. 'скорость'"},
                     "limit":     {"type": "number", "description": "Max results (optional, default 10)"},
                 },
                 "required": ["query"],
@@ -1237,19 +1260,32 @@ def get_tool_definitions() -> list[dict]:
         },
         {
             "name": "list_indexed",
-            "description": "Get status and file counts in RAG database.",
+            "description": ("List what is indexed: file_name, format, chunk_count and status "
+                            "per file, with totals in summary. Use to check that a document is "
+                            "in the index before saying it holds nothing, to find the exact "
+                            "file name for source_like or locate_quote, or to see what a folder "
+                            "or dataset contains. A file with status other than indexed, or "
+                            "chunk_count 0, cannot be found by search."),
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "folder_filter": {"type": "string", "description": "Folder filter (optional)"},
-                    "limit":         {"type": "number", "description": "Limit results (optional, default 50)"},
-                    "dataset":       {"type": "string", "description": "Dataset name (optional)"},
+                    "folder_filter": {"type": "string", "description": "Optional: part of a folder path or project name, e.g. '4БА'"},
+                    "limit":         {"type": "number", "description": "How many files to list (default 50); summary.total_files is the real count"},
+                    "dataset":       {"type": "string", "description": "Optional: one dataset, e.g. 'normative'"},
                 },
             },
         },
         {
             "name": "locate_quote",
-            "description": "Find which page(s) of a source document contain a quote.",
+            "description": ("Find the page numbers of a passage in its source PDF, for a "
+                            "citation like 'СП 7.13130.2013, п. 6.10, с. 12'. Pass a sentence "
+                            "or two of child_text from a search_documents result and that result's "
+                            "file_name or source_path. status: found (pages listed), not_found "
+                            "(the text was not found on any page; try a shorter piece), "
+                            "not_indexed (no such document in the index), unsupported_format "
+                            "(not a PDF: spreadsheets and Word files have no pages). Each call "
+                            "opens the PDF (median about 0.7 s), so call it only for passages "
+                            "you will cite."),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1262,19 +1298,31 @@ def get_tool_definitions() -> list[dict]:
         },
         {
             "name": "graph_neighbors",
-            "description": "Find semantically related documents in graph.",
+            "description": ("List documents whose content is close to a given document: "
+                            "doc_id, similarity and file_name. Use to find the other sheets, "
+                            "volumes or norms that go with a document you already found, e.g. "
+                            "the specification for a drawing. Pass doc_id from a search "
+                            "result. This does not search by words; for that use "
+                            "search_documents."),
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "doc_id": {"type": "string", "description": "Document ID"},
-                    "top_k":  {"type": "number",  "description": "Number of neighbors (optional, default 5)"},
+                    "doc_id": {"type": "string", "description": "doc_id of a search result"},
+                    "top_k":  {"type": "number",  "description": "How many related documents (default 5)"},
                 },
                 "required": ["doc_id"],
             },
         },
         {
             "name": "extract_structured_values",
-            "description": "Extract structured label/value pairs from indexed parent chunks (for vertical tables and technical sheets).",
+            "description": ("Read every value given for one parameter label across indexed "
+                            "technical sheets and vertical tables (label in one cell, value "
+                            "next to it): 'Потеря давления', 'Параметр настройки', 'Расход "
+                            "воздуха'. Returns one row per occurrence: record, label, value, unit, "
+                            "confidence, evidence (the line it came from) and source_path, so "
+                            "values from different equipment stay separate. Use when the label is known "
+                            "and you need all its values; for a total over a table column use "
+                            "sum_table_values."),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1288,7 +1336,13 @@ def get_tool_definitions() -> list[dict]:
         },
         {
             "name": "search_drawings",
-            "description": "Visual search over drawing pages (ColPali/Jina). Finds чертежи by content, OCR-free.",
+            "description": ("Find drawing pages (чертежи, схемы, планы) by what is drawn on "
+                            "them, from page images rather than extracted text: 'схема "
+                            "приточной установки', 'план вентиляции 3 этажа'. Use when the "
+                            "answer is in a drawing that search_documents cannot read. Returns "
+                            "enabled, results (page hits with their source) and scope. With "
+                            "enabled: false the visual index is turned off on this server and "
+                            "hint says how; fall back to search_documents."),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1305,7 +1359,8 @@ def get_tool_definitions() -> list[dict]:
             "description": ("Deterministically SUM or COUNT a numeric column over ALL rows of a "
                             "table (smeta/spec/ВОР). Re-parses the source xlsx/pdf/docx and computes "
                             "in Python — verified totals, no LLM arithmetic. Use for 'сколько/итого/"
-                            "сумма/объём/площадь/количество'."),
+                            "сумма/объём/площадь/количество'. To see the table first, or count "
+                            "rows per type, use get_table."),
             "inputSchema": {
                 "type": "object",
                 "properties": {

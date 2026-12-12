@@ -1,0 +1,4 @@
+# tiktoken checks the vocabulary's SHA-256 byte for byte. A CRLF conversion on
+# Windows checkout would change it and the file would be rejected.
+chunker/vocab/* -text
+chunker/vocab/README.md text

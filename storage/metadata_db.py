@@ -272,9 +272,6 @@ def list_files(db_path: Path, folder_filter: str | None = None, dataset: str | N
         conn.row_factory = sqlite3.Row
         where = []
         params = []
-        if folder_filter:
-            where.append("source_path LIKE ?")
-            params.append("%" + folder_filter + "%")
         if dataset:
             where.append("dataset = ?")
             params.append(dataset)
@@ -282,7 +279,13 @@ def list_files(db_path: Path, folder_filter: str | None = None, dataset: str | N
         if where:
             query += " WHERE " + " AND ".join(where)
         rows = conn.execute(query, params).fetchall()
-    return [dict(r) for r in rows]
+    out = [dict(r) for r in rows]
+    if folder_filter:
+        # In Python: SQLite's lower() and LIKE fold only ASCII, so "4ба" would
+        # not find "4БА". Same rule as the vector store (storage/path_filter.py).
+        from storage.path_filter import matches
+        out = [r for r in out if matches(r.get("source_path", ""), folder_filter)]
+    return out
 
 def delete_file(db_path: Path, source_path: str, *, preserve_rules: bool = False) -> None:
     import hashlib

@@ -36,8 +36,27 @@ def should_defer(path: Path) -> bool:
     return False
 
 
+class SkipFile(Exception):
+    """A file the indexer cannot read, with the reason.
+
+    Raised by a parser, or by the stand-in get_parser returns when a parser
+    module cannot be loaded. The indexer records the file with `status` and
+    zero fragments, and reindex_status lists it with `reason`, so a missing
+    module or converter is visible instead of passing for an empty file.
+    """
+
+    def __init__(self, reason: str, status: str = "skipped"):
+        super().__init__(reason)
+        self.reason = reason
+        self.status = status
+
+
 def get_parser(path: Path):
-    """Вернуть parse(path) из нужного модуля или None."""
+    """Вернуть parse(path) из нужного модуля или None для неизвестного типа.
+
+    Если модуль парсера не загружается (не установлен, нет зависимости),
+    возвращается парсер, который бросает SkipFile с причиной.
+    """
     entry = _MAPPING.get(path.suffix.lower())
     if entry is None:
         return None
@@ -45,8 +64,13 @@ def get_parser(path: Path):
     try:
         mod = importlib.import_module(mod_name)
         return getattr(mod, fn_name)
-    except (ModuleNotFoundError, AttributeError):
-        return lambda p: None
+    except (ImportError, AttributeError) as e:
+        reason = f"parser {mod_name}.{fn_name} unavailable: {type(e).__name__}: {e}"
+
+        def _unavailable(_path, _reason=reason):
+            raise SkipFile(_reason, status="skipped_no_parser")
+
+        return _unavailable
 
 
 if __name__ == "__main__":

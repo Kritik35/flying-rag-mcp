@@ -228,6 +228,7 @@ class TestF39BoundedStdioBridge(unittest.TestCase):
 
 
 class TestF40F41SecurityAndTokens(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "win32", "needs icacls (Windows ACL)")
     def test_token_atomic_bom_acl_and_read_role_cannot_mutate(self):
         with tempfile.TemporaryDirectory() as td:
             tf = Path(td) / "tok.json"

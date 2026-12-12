@@ -25,6 +25,7 @@ from __future__ import annotations
 import os
 import tempfile
 import time
+import sys
 import unittest
 from pathlib import Path
 
@@ -54,6 +55,7 @@ class DocumentKeyTests(unittest.TestCase):
         self.assertEqual(_document_key(r"C:\corpus\ведомость (1).xlsx"),
                          _document_key(r"C:\corpus\ведомость.xlsx"))
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows paths and case-insensitive file names")
     def test_a_year_in_a_norm_designation_is_not_an_issue_number(self):
         self.assertEqual(_document_key(r"C:\corpus\ГОСТ 12.1.019-2017.docx"),
                          "гост 12.1.019-2017")
@@ -121,6 +123,7 @@ class SetAsideIsReportedTests(unittest.TestCase):
         self.assertEqual([Path(p).name for p in group["set_aside"]],
                          ["PR-RD-HV2-С-00-СО-06.xlsx"])
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows paths and case-insensitive file names")
     def test_without_dates_the_issue_number_decides(self):
         """Файлов может не быть на диске: тогда номер издания — всё, что есть."""
         groups = _copy_groups([r"C:\нет\PR-RD-HV2-С-00-СО.xlsx",

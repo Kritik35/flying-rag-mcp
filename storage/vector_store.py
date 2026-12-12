@@ -433,12 +433,8 @@ def search(
     def _build_where() -> str | None:
         parts = []
         if folder_filter:
-            safe = folder_filter.replace("'", "''")
-            if ((":\\" in folder_filter or ":/" in folder_filter or folder_filter.startswith(("\\", "/")))
-                and any(folder_filter.lower().endswith(ext) for ext in [".pdf", ".docx", ".doc", ".xlsx", ".xls", ".txt", ".dwg"])):
-                parts.append(f"source_path = '{safe}'")
-            else:
-                parts.append(f"source_path LIKE '%{safe}%'")
+            from storage.path_filter import lance_where
+            parts.append(lance_where(folder_filter))
         if dataset:
             safe_ds = dataset.replace("'", "''")
             _path_patterns = {
@@ -641,11 +637,13 @@ def search(
     else:
         hydration_error = "metadata_db_missing"
 
+    from storage.path_filter import same_file
+
     out = []
     source_mismatch = 0
     for r in deduped_rows[:top_k]:
         parent = parent_texts.get(r.get("parent_id"))
-        if parent and parent[0] != r.get("source_path"):
+        if parent and not same_file(parent[0], r.get("source_path") or ""):
             source_mismatch += 1
             parent = None
         hit = build_search_result(r, parent_text=parent[1] if parent else None)

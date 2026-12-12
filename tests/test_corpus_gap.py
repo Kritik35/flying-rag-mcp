@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import sys
 import unittest
 from pathlib import Path
 
@@ -73,6 +74,7 @@ class FindGapTests(unittest.TestCase):
         self.assertNotIn("~$временный.xlsx",
                          [Path(p).name for p in report[0]["missing"]])
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows paths and case-insensitive file names")
     def test_the_comparison_ignores_case_and_path_shape(self):
         """В базе путь мог лечь с другим регистром или через прямые слэши."""
         odd = str(self.a).replace("\\", "/").upper()

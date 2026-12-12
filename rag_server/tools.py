@@ -1441,7 +1441,7 @@ def get_tool_definitions() -> list[dict]:
                     "section": {"type": "string", "description": "Optional: keep only rows under a section whose title contains this"},
                     "subject": {"type": "string", "description": "Optional: keep only rows matching these words"},
                     "group_by": {"type": "string", "description": "Optional: part of a column header, e.g. 'тип' or 'марка' — returns a count per distinct value"},
-                    "max_rows": {"type": "number", "description": "How many rows to return (default 200); total_rows always reports the real count"},
+                    "max_rows": {"type": "number", "description": "Rows per page (default 200, at most 500); total_rows always reports the real count, next_offset continues"},
                     "offset": {"type": "number", "description": "Row to start from; pass next_offset of the previous page to continue"},
                     "table": {"type": "number", "description": "Which table of the file (1 = largest; see tables in the reply)"},
                     "dataset": {"type": "string", "description": "Optional dataset filter"},

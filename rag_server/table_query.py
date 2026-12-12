@@ -982,6 +982,10 @@ def _count_by_column(rows: list[dict[str, Any]], column: str) -> dict[str, int]:
     return counts
 
 
+# Самая длинная страница get_table; больше — следующими страницами.
+GET_TABLE_MAX_ROWS = 500
+
+
 def get_table(
     source_like: str,
     section: Optional[str] = None,
@@ -1048,6 +1052,9 @@ def get_table(
             sections[label] = sections.get(label, 0) + 1
 
     offset = max(0, int(offset))
+    # Страница ограничена сверху: max_rows=100000 раньше отдавал всю таблицу
+    # одним ответом и забивал контекст агента. Дальше — по next_offset.
+    max_rows = max(1, min(int(max_rows), GET_TABLE_MAX_ROWS))
     page = table_rows[offset:offset + max_rows]
     result: dict[str, Any] = {
         "matched": bool(table_rows),
@@ -1058,6 +1065,7 @@ def get_table(
         "columns": chosen["columns"],
         "total_rows": len(table_rows),
         "offset": offset,
+        "page_size": max_rows,
         "returned_rows": len(page),
         "truncated": offset + len(page) < len(table_rows),
         "rows": [_full_row(r) for r in page],

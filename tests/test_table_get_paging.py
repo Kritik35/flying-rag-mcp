@@ -73,6 +73,19 @@ class GetTablePagingTests(unittest.TestCase):
         rooms = table_query.get_table("Спецификация", table=2)["rows"]
         self.assertEqual(rooms[0]["_table"], 2)
 
+    def test_a_huge_page_is_capped_and_continues(self):
+        from unittest import mock
+
+        with mock.patch.object(table_query, "GET_TABLE_MAX_ROWS", 10):
+            first = table_query.get_table("Спецификация", max_rows=100000)
+        self.assertEqual(first["returned_rows"], 10)
+        self.assertEqual(first["page_size"], 10)
+        self.assertEqual(first["next_offset"], 10)
+
+    def test_a_zero_or_negative_page_still_returns_a_row(self):
+        page = table_query.get_table("Спецификация", max_rows=0, offset=-5)
+        self.assertEqual((page["offset"], page["returned_rows"]), (0, 1))
+
 
 if __name__ == "__main__":
     unittest.main()

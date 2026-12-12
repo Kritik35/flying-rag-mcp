@@ -45,3 +45,32 @@ class ToolDescriptionTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HiddenSearchKnobTests(unittest.TestCase):
+    """alpha, use_cache and debug are for the operator, not for the agent."""
+
+    def test_the_agent_does_not_see_the_internal_knobs(self):
+        search = next(t for t in get_tool_definitions() if t["name"] == "search_documents")
+        for knob in ("alpha", "use_cache", "debug"):
+            self.assertNotIn(knob, search["inputSchema"]["properties"])
+
+    def test_a_caller_that_passes_them_still_gets_them_through(self):
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from rag_server import server
+
+        seen = {}
+
+        def fake_search(**kwargs):
+            seen.update(kwargs)
+            return []
+
+        params = SimpleNamespace(name="search_documents", arguments={
+            "query": "x", "alpha": 0.3, "use_cache": False, "debug": True,
+        })
+        with patch.object(server, "search_documents", side_effect=fake_search):
+            result = asyncio.run(server.handle_v2_call_tool(None, params))
+        self.assertFalse(result.is_error)
+        self.assertEqual((seen["alpha"], seen["use_cache"], seen["debug"]), (0.3, False, True))

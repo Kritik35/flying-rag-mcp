@@ -1196,6 +1196,10 @@ def reindex_status(job_id: str | None = None, limit: int = 20) -> dict:
         return {"error": str(e)}
 
 
+# search_documents still takes alpha, use_cache and debug: the evaluation
+# scripts and the operator use them. They are left out of the schema because
+# an agent that sees a knob turns it at random, and none of them changes what
+# the agent gets as an answer.
 def get_tool_definitions() -> list[dict]:
     return [
         {
@@ -1227,9 +1231,6 @@ def get_tool_definitions() -> list[dict]:
                         "type": ["boolean", "null"],
                         "description": "Enable LLM reranking: true=force, false=off, null/omitted=auto by config",
                     },
-                    "alpha":         {"type": "number",  "description": "Vector search weight. Omit for automatic routing (0.25 for exact identifiers, otherwise 0.7). Explicit weights override routing."},
-                    "use_cache":     {"type": "boolean", "description": "Use semantic query cache (optional, default true)"},
-                    "debug":         {"type": "boolean", "description": "Return routing/retrieval debug trace (optional, default false)"},
                     "include_visual": {"type": "boolean", "description": "Also return ColPali drawing hits as {results, visual} (optional, default false)"},
                     "use_les_db":    {"type": "boolean", "description": "Query the external Les Qdrant DB instead of the local LanceDB (optional, default false)"},
                 },

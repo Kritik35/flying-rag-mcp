@@ -319,7 +319,10 @@ class ProductionReadinessTests(unittest.TestCase):
         self.assertEqual(command, ["python.exe", "indexer.py", "--force", "--no-cache", r"C:\docs"])
         self.assertIn("reindex_status", {tool["name"] for tool in get_tool_definitions()})
         search_tool = next(tool for tool in get_tool_definitions() if tool["name"] == "search_documents")
-        self.assertIn("use_cache", search_tool["inputSchema"]["properties"])
+        self.assertIn("use_cache", next(
+            tool for tool in get_tool_definitions() if tool["name"] == "reindex_path"
+        )["inputSchema"]["properties"])
+        self.assertNotIn("use_cache", search_tool["inputSchema"]["properties"])
 
     def test_reindex_status_reconciles_completed_started_job_from_done_log(self):
         import rag_server.tools as tools

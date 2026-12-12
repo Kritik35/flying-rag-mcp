@@ -223,6 +223,7 @@ def _dispatch(name: str, arguments: dict):
             use_cache=bool(arguments.get("use_cache", True)),
             debug=bool(arguments.get("debug", False)),
             include_visual=bool(arguments.get("include_visual", False)),
+            detail=str(arguments.get("detail", "brief")),
         )
     elif name == "extract_structured_values":
         return extract_structured_values(
@@ -331,7 +332,7 @@ async def handle_call_tool(name: str, arguments: dict) -> list[types.TextContent
     return [
         types.TextContent(
             type="text",
-            text=json.dumps(result, ensure_ascii=False, indent=2),
+            text=json.dumps(result, ensure_ascii=False, separators=(",", ":")),
         )
     ]
 
@@ -350,7 +351,7 @@ async def handle_v2_call_tool(ctx, params):
             ])
     result = await _execute_call_tool(name, arguments)
     return types.CallToolResult(is_error=_is_error_result(result), content=[
-        types.TextContent(type="text", text=json.dumps(result, ensure_ascii=False, indent=2))
+        types.TextContent(type="text", text=json.dumps(result, ensure_ascii=False, separators=(",", ":")))
     ])
 
 

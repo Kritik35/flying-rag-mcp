@@ -70,7 +70,7 @@ class SearchEfficiencyTests(unittest.TestCase):
                                                 with patch("rag_server.rerank_policy.decide_rerank", return_value=decision):
                                                     with patch("storage.source_focus.concentrate_sources", side_effect=lambda results, **_kw: results):
                                                         with patch("rag_server.crag.grade_retrieval", return_value=verdict):
-                                                            out = tools.search_documents("plain query", top_k=1, use_cache=True)
+                                                            out = tools.search_documents("plain query", top_k=1, use_cache=True, detail="full")
 
         self.assertEqual(out, [dict(result, match_quality="strong")])
         self.assertEqual(calls, [["plain query"]])

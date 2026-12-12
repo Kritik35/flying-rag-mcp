@@ -193,6 +193,40 @@ def blocked_result(
     return [payload]
 
 
+# Answer depth. brief is the default: where the passage is and what it says,
+# without the ~1000-token parent context that `text` carries next to a nearly
+# identical `child_text`. full returns the result as the search built it.
+DETAIL_LEVELS = ("brief", "full")
+# 350 characters of Russian norm text are about 160 tokens, so five brief
+# results with their file names and paths stay under 1500 tokens.
+BRIEF_QUOTE_CHARS = 350
+_FULL_ONLY_KEYS = {"text", "child_text", "context_source", "context_chars",
+                   "quality", "parent_id", "chunk_id"}
+
+
+def _brief(item: dict) -> dict:
+    if not isinstance(item, dict) or not ({"text", "child_text"} & item.keys()):
+        return item
+    quote = (item.get("child_text") or item.get("text") or "").strip()
+    if len(quote) > BRIEF_QUOTE_CHARS:
+        cut = quote[:BRIEF_QUOTE_CHARS]
+        space = cut.rfind(" ")
+        if space > BRIEF_QUOTE_CHARS // 2:
+            cut = cut[:space]
+        quote = cut.rstrip(" ,;:") + "…"
+    out = {k: v for k, v in item.items() if k not in _FULL_ONLY_KEYS}
+    if isinstance(out.get("score"), float):
+        out["score"] = round(out["score"], 3)
+    out["quote"] = quote
+    return out
+
+
+def shape_results(results, detail: str = "brief"):
+    if str(detail or "brief").casefold() == "full" or not isinstance(results, list):
+        return results
+    return [_brief(item) for item in results]
+
+
 # What the agent is told about the whole answer, on the first result. The
 # grade is the CRAG verdict the search already computes; until now it only
 # reached the client with debug=true, so a weak answer looked like a strong
@@ -344,6 +378,7 @@ def search_documents(
     debug: bool = False,
     include_visual: bool = False,
     use_les_db: bool = False,
+    detail: str = "brief",
 ) -> list[dict] | dict:
     from embedder.client import _DEFAULT_PROVIDER, get_embeddings
     from storage.vector_store import search
@@ -710,7 +745,9 @@ def search_documents(
             hit = cache.lookup_exact(query, scope_key=scope_key)
             if hit:
                 cached = hit.results[:top_k]
-                return project_evidence.annotate(cached, project_evidence.notice(identifiers, cached, wants_properties))
+                return shape_results(
+                    project_evidence.annotate(cached, project_evidence.notice(identifiers, cached, wants_properties)),
+                    detail)
 
         primary_embedding = None
         if effective_alpha == 0.0:
@@ -791,12 +828,12 @@ def search_documents(
                 final = [dict(final[0], **notice), *final[1:]]
             elif not debug:
                 final = [dict(notice, status="partial")]
-        detail = project_evidence.notice(identifiers, final, wants_properties)
-        if detail:
+        evidence_notice = project_evidence.notice(identifiers, final, wants_properties)
+        if evidence_notice:
             from rag_server.crag import CragVerdict
-            verdict = CragVerdict("uncertain", 0.0, detail["evidence_reason"], False)
-            final = project_evidence.annotate(final, detail)
-            retrieval_info.update(detail)
+            verdict = CragVerdict("uncertain", 0.0, evidence_notice["evidence_reason"], False)
+            final = project_evidence.annotate(final, evidence_notice)
+            retrieval_info.update(evidence_notice)
         quality = match_quality(verdict, final)
         if quality and final:
             final = [dict(final[0], **quality), *final[1:]]
@@ -824,13 +861,14 @@ def search_documents(
                 print(f"[tools] visual search skipped: {_cp_err}", file=sys.stderr)
 
         if not debug:
-            return {"results": final, "visual": visual_hits} if include_visual else final
+            shaped = shape_results(final, detail)
+            return {"results": shaped, "visual": visual_hits} if include_visual else shaped
 
         trace = {
             # A hybrid request served by the dense channel alone is degraded,
             # and the status has to say so — otherwise a broken FTS index and a
             # healthy contour produce identical traces.
-            "status": "partial" if detail or unresolved or retrieval_info.get("unconfirmed_quantities") else ("degraded" if retrieval_info.get("degraded") else "ok"),
+            "status": "partial" if evidence_notice or unresolved or retrieval_info.get("unconfirmed_quantities") else ("degraded" if retrieval_info.get("degraded") else "ok"),
             "route": route.route,
             "reason": route.reason,
             "confidence": route.confidence,
@@ -1282,8 +1320,9 @@ def get_tool_definitions() -> list[dict]:
                             "'СП 60.13330 п. 7.2'. Searches by meaning and by exact words at "
                             "once and leans to exact words when the query names a norm "
                             "designation or a code; a named clause of a norm comes back first "
-                            "with section 'Пункт N'. Each result: file_name, source_path, section, text (the "
-                            "surrounding context), child_text (the passage that matched), score. "
+                            "with section 'Пункт N'. Each result: file_name, source_path, section, quote "
+                            "(the passage that matched), score; detail: full adds text (the "
+                            "surrounding context). "
                             "The first result carries match_quality: strong, weak or none, "
                             "with match_hint saying what to do next when it is not strong. "
                             "It may also carry evidence_status: partial with "
@@ -1306,6 +1345,7 @@ def get_tool_definitions() -> list[dict]:
                         "description": "Enable LLM reranking: true=force, false=off, null/omitted=auto by config",
                     },
                     "include_visual": {"type": "boolean", "description": "Also return ColPali drawing hits as {results, visual} (optional, default false)"},
+                    "detail":        {"type": "string", "enum": ["brief", "full"], "description": "brief (default): where each passage is and a quote of the matched passage. full: also the surrounding context (text) and internal fields; use it when the quote alone is not enough to answer"},
                     "use_les_db":    {"type": "boolean", "description": "Query the external Les Qdrant DB instead of the local LanceDB (optional, default false)"},
                 },
                 "required": ["query"],

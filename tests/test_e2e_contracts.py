@@ -336,12 +336,21 @@ class E2EContractTests(unittest.TestCase):
     # ── parent hydration ─────────────────────────────────────────────────
 
     def test_results_carry_parent_context_not_child_chunks(self):
-        results = self._search("противодымная вентиляция", top_k=3)
+        results = self._search("противодымная вентиляция", top_k=3, detail="full")
         sources = [r["context_source"] for r in results]
         self.assertTrue(
             any(s.startswith("parent") for s in sources),
             f"every result fell back to a child chunk: {sources}",
         )
+
+    def test_default_answer_is_brief(self):
+        results = self._search("противодымная вентиляция", top_k=3)
+        self.assertTrue(results)
+        for r in results:
+            self.assertTrue(r["quote"])
+            self.assertIn("source_path", r)
+            self.assertNotIn("text", r)
+            self.assertNotIn("child_text", r)
 
     def test_parent_hydration_is_reported_in_the_trace(self):
         out = self._search("противодымная вентиляция", top_k=3, debug=True)

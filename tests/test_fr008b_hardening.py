@@ -83,7 +83,7 @@ class MultiSourceTests(unittest.TestCase):
         self.assertEqual(len({h["chunk_id"] for h in clauses}), 2)
 
     def test_partial_result_is_visible_without_debug(self):
-        hits = self.search("СП 77.888 пункт 4.1 и СП 55.666 пункт 4.1")
+        hits = self.search("СП 77.888 пункт 4.1 и СП 55.666 пункт 4.1", detail="full")
         self.assertTrue(hits)
         self.assertEqual(hits[0]["parent_id"],"1")
         self.assertEqual(hits[0].get("evidence_status"),"partial")

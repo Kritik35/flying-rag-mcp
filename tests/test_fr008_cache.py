@@ -66,5 +66,6 @@ class CachedSearchTests(unittest.TestCase):
 
     def test_plain_exact_cache_still_short_circuits(self):
         self.cache.lookup_exact.return_value = CacheHit([{"text":"same"}],1.,0.)
-        self.assertEqual(tools.search_documents("Вентиляция"),[{"text":"same"}])
+        self.assertEqual(tools.search_documents("Вентиляция", detail="full"),[{"text":"same"}])
+        self.assertEqual(tools.search_documents("Вентиляция"),[{"quote":"same"}])
 

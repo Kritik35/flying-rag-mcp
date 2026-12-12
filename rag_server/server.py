@@ -18,7 +18,7 @@ from rag_server.tools import (
     get_tool_definitions, search_documents, list_indexed, reindex_path,
     graph_neighbors, search_rules, reindex_status, extract_structured_values,
     locate_quote,
-    search_drawings, sum_table_values, get_table
+    search_drawings, sum_table_values, get_table, enabled_tool_definitions
 )
 
 # Eagerly import retrieval dependencies to avoid import locks in asyncio worker threads
@@ -193,7 +193,21 @@ def _safe_result(value, key: str | None = None, diagnostic: bool = False):
     return safe
 
 
+def _admin_tool_allowed(name: str) -> bool:
+    from rag_server.tools import tool_listed
+    if tool_listed(name):
+        return True
+    from rag_server.security import AUTH_ROLE_CTX, PERSISTENT_MODE_CTX
+    return bool(PERSISTENT_MODE_CTX.get()) and AUTH_ROLE_CTX.get() == "admin"
+
+
 def _dispatch(name: str, arguments: dict):
+    from rag_server.tools import ADMIN_TOOLS
+    if name in ADMIN_TOOLS and not _admin_tool_allowed(name):
+        return _error_result(
+            "tool_not_enabled", f"Tool '{name}' is not enabled on this server.",
+            "Use the listed tools. The operator can set mcp.tool_set: full in config.yaml.",
+        )
     if name == "search_documents":
         # rerank: pass None through (auto mode); coerce only explicit bools
         rerank = arguments.get("rerank")
@@ -298,7 +312,9 @@ _validators = {name: validator_for(schema)(schema) for name, schema in _input_sc
 
 
 async def handle_list_tools(ctx, params):
-    return types.ListToolsResult(tools=[types.Tool.model_validate(item) for item in _definitions])
+    from rag_server.tools import enabled_tool_definitions
+    return types.ListToolsResult(
+        tools=[types.Tool.model_validate(item) for item in enabled_tool_definitions()])
 
 
 async def _execute_call_tool(name: str, arguments: dict) -> dict:
@@ -348,9 +364,10 @@ else:
 
     @app.list_tools()
     async def _legacy_list_tools() -> list[types.Tool]:
+        from rag_server.tools import enabled_tool_definitions
         return [
             types.Tool(name=d["name"], description=d["description"], inputSchema=d["inputSchema"])
-            for d in _definitions
+            for d in enabled_tool_definitions()
         ]
 
     @app.call_tool()

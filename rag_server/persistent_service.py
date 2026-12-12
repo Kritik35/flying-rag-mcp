@@ -244,7 +244,10 @@ def serve_persistent(
 
     def _make_tools_list():
         out = []
+        listed = {d["name"] for d in rag_srv.enabled_tool_definitions()}
         for d in definitions:
+            if d["name"] not in listed:
+                continue
             desc = d["description"]
             if d["name"] == "reindex_path" and not allow_mutations:
                 desc = f"{desc} [Disabled in persistent read-only retrieval mode]"

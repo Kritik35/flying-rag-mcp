@@ -121,6 +121,9 @@ mcp:
   server_name: flying-rag
   server_version: 0.1.0
   transport: stdio
+  # reader — инструменты для чтения (по умолчанию); full — ещё reindex_path,
+  # reindex_status, graph_neighbors и search_rules.
+  tool_set: reader
 
 # ODA File Converter — только для парсинга DWG (опционально).
 oda:

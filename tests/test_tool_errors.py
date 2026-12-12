@@ -63,9 +63,9 @@ class ToolErrorTests(unittest.TestCase):
 
     def test_a_missing_argument_names_the_argument(self):
         # The legacy path has no schema check, so the dispatcher raises KeyError.
-        result = asyncio.run(server._execute_call_tool("graph_neighbors", {}))
+        result = asyncio.run(server._execute_call_tool("get_table", {}))
         self.assertEqual(result["error_code"], "missing_argument")
-        self.assertIn("doc_id", result["error"])
+        self.assertIn("source_like", result["error"])
 
     def test_a_bad_value_says_what_was_wrong(self):
         with patch.object(server, "_dispatch", side_effect=ValueError("top_k must be a number")):
@@ -100,7 +100,8 @@ class ToolErrorTests(unittest.TestCase):
         tokens = [PERSISTENT_MODE_CTX.set(True), SERVICE_MUTATIONS_CTX.set(True),
                   AUTH_ROLE_CTX.set("read")]
         try:
-            result = server._dispatch("reindex_path", {"path": "x"})
+            with patch("rag_server.tools.configured_tool_set", return_value="full"):
+                result = server._dispatch("reindex_path", {"path": "x"})
         finally:
             AUTH_ROLE_CTX.reset(tokens[2])
             SERVICE_MUTATIONS_CTX.reset(tokens[1])

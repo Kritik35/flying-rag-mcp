@@ -1234,6 +1234,40 @@ def reindex_status(job_id: str | None = None, limit: int = 20) -> dict:
         return {"error": str(e)}
 
 
+# Tools an agent that only reads does not need. Reindexing changes the store;
+# graph_neighbors and search_rules overlap with search_documents and confuse
+# the choice. They are listed only with mcp.tool_set: full. In the persistent
+# service an admin token may still call them.
+ADMIN_TOOLS = frozenset({"reindex_path", "reindex_status", "graph_neighbors", "search_rules"})
+TOOL_SETS = ("reader", "full")
+_TOOL_SET_WARNED = False
+
+
+def configured_tool_set(cfg: dict | None = None) -> str:
+    """mcp.tool_set from config.yaml: reader (default) or full."""
+    global _TOOL_SET_WARNED
+    if cfg is None:
+        from config_loader import load_config
+        cfg = load_config()
+    value = str(((cfg or {}).get("mcp") or {}).get("tool_set", "reader")).strip().casefold()
+    if value in TOOL_SETS:
+        return value
+    if not _TOOL_SET_WARNED:
+        print(f"[tools] unknown mcp.tool_set {value!r}; using reader", file=sys.stderr)
+        _TOOL_SET_WARNED = True
+    return "reader"
+
+
+def tool_listed(name: str, tool_set: str | None = None) -> bool:
+    tool_set = tool_set or configured_tool_set()
+    return tool_set == "full" or name not in ADMIN_TOOLS
+
+
+def enabled_tool_definitions(tool_set: str | None = None) -> list[dict]:
+    tool_set = tool_set or configured_tool_set()
+    return [d for d in get_tool_definitions() if tool_listed(d["name"], tool_set)]
+
+
 # search_documents still takes alpha, use_cache and debug: the evaluation
 # scripts and the operator use them. They are left out of the schema because
 # an agent that sees a knob turns it at random, and none of them changes what
